@@ -1,0 +1,45 @@
+name: Build PKCFocusVibe
+
+# 上传文件后自动触发，也可在 Actions 页面手动点 Run workflow
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode SDK
+        run: |
+          xcode-select -p
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile arm64 dylib
+        run: |
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -framework Foundation \
+            -O2 \
+            -Wall \
+            -o libPKCFocusVibe.dylib \
+            PKCFocusVibe.m
+
+      - name: Ad-hoc codesign
+        run: |
+          codesign -f -s - libPKCFocusVibe.dylib
+          codesign -dv libPKCFocusVibe.dylib
+          file libPKCFocusVibe.dylib
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libPKCFocusVibe
+          path: libPKCFocusVibe.dylib
+          if-no-files-found: error
