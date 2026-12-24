@@ -1,29 +1,70 @@
-// PKCFocusVibe.m
+// PKCFocusVibe.m (v3)
 // 让 PKCWeChatTools 的「启用震动提醒」跟随 iOS 专注模式 / 免打扰：
 //   未开免打扰 -> 正常震动 + 通知
 //   已开免打扰 -> 不震动（通知本身由 iOS 静默）
 //
-// 实现方式：只重写 PKCWeChatTools_*.dylib 自己的 __la_symbol_ptr 中
-// _AudioServicesPlaySystemSound 这一项，不全局 fishhook，
-// 微信主程序与其他插件的震动调用完全不受影响。
-// 零外部依赖：不需要 Cydia Substrate / Theos 运行时，只需 Foundation。
+// 依据 PKCWeChatTools_0.9-6.dylib 实际符号表：
+//   震动走 UIImpactFeedbackGenerator / UINotificationFeedbackGenerator
+//   (impactOccurred / impactOccurredWithIntensity: / notificationOccurred:)
+//   以及 AudioServicesPlaySystemSound（提示音/系统震动）
+// v3 同时 hook 这两条路径；只在 isFocused=YES 时吞掉，平时放行原实现。
+// 零外部依赖：不硬链接 UIKit / Intents，运行时 NSClassFromString + dlsym。
 
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 #import <dlfcn.h>
-#import <objc/message.h>
 #import <sys/mman.h>
 #import <unistd.h>
 #import <string.h>
 #import <stdint.h>
+#import <pthread.h>
+#import <stdarg.h>
 
-typedef uint32_t PKCSystemSoundID;
-typedef void (*PKCPlaySoundFn)(PKCSystemSoundID);
+typedef void (*PKCPlaySoundFn)(uint32_t);
+typedef void (*PKCPlaySoundCompletionFn)(uint32_t, id);
 
 static PKCPlaySoundFn origPlaySound = NULL;
+static PKCPlaySoundFn origPlayAlertSound = NULL;
+static PKCPlaySoundCompletionFn origPlaySoundWithCompletion = NULL;
+
+static IMP origImpactOccurred = NULL;
+static IMP origImpactWithIntensity = NULL;
+static IMP origNotificationOccurred = NULL;
+
+static pthread_mutex_t PKCLogLock = PTHREAD_MUTEX_INITIALIZER;
 static int patchedSlotCount = 0;
+
+static void PKCHookFeedbackGenerators(void);
+
+static void PKCLog(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *line = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    NSLog(@"[PKCFocusVibe] %@", line);
+
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/PKCFocusVibe.log"];
+    NSString *entry = [NSString stringWithFormat:@"%@\n", line];
+    pthread_mutex_lock(&PKCLogLock);
+    @try {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) {
+            [[NSData data] writeToFile:path atomically:YES];
+            fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        }
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:[entry dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh closeFile];
+        }
+    } @catch (NSException *e) {
+    }
+    pthread_mutex_unlock(&PKCLogLock);
+}
 
 // 读取 iOS 专注模式状态（iOS 15+）。运行时 dlopen Intents，不硬链接。
 static BOOL PKCIsFocused(void) {
@@ -33,138 +74,202 @@ static BOOL PKCIsFocused(void) {
         dlopen("/System/Library/Frameworks/Intents.framework/Intents", RTLD_LAZY);
         centerCls = NSClassFromString(@"INFocusStatusCenter");
     });
-    if (!centerCls) return NO;
+    if (!centerCls) { PKCLog(@"INFocusStatusCenter class not found"); return NO; }
 
     id center = [centerCls performSelector:@selector(defaultCenter)];
     if (!center) return NO;
 
+    NSInteger auth = [[center valueForKey:@"authorizationStatus"] integerValue];
     id status = [center performSelector:@selector(focusStatus)];
-    if (!status) return NO;
+    BOOL focused = NO;
 
-    // 兼容 isFocused / focused 两种 KVC 键
-    for (NSString *key in @[@"isFocused", @"focused"]) {
-        id value = [status valueForKey:key];
-        if ([value isKindOfClass:[NSNumber class]]) {
-            return ((NSNumber *)value).boolValue;
+    if (status && [status respondsToSelector:@selector(isFocused)]) {
+        focused = ((BOOL (*)(id, SEL))objc_msgSend)(status, @selector(isFocused));
+    } else if (status) {
+        for (NSString *key in @[@"isFocused", @"focused"]) {
+            id value = [status valueForKey:key];
+            if ([value isKindOfClass:[NSNumber class]]) {
+                focused = ((NSNumber *)value).boolValue;
+                break;
+            }
         }
     }
-    return NO;
+    return focused;
 }
 
-static void PKCHookedPlaySound(PKCSystemSoundID inSystemSoundID) {
+#pragma mark - Hook: AudioServices (PKC 提示音/系统震动)
+
+static void PKCHookedPlaySound(uint32_t soundID) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed PlaySystemSound(%u)", soundID); return; }
+    if (origPlaySound) origPlaySound(soundID);
+}
+
+static void PKCHookedPlayAlertSound(uint32_t soundID) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed PlayAlertSound(%u)", soundID); return; }
+    if (origPlayAlertSound) origPlayAlertSound(soundID);
+}
+
+static void PKCHookedPlaySoundWithCompletion(uint32_t soundID, id completion) {
     if (PKCIsFocused()) {
-        return;  // 免打扰开启：吞掉 PKC 的独立震动/音效
+        PKCLog(@"suppressed PlaySystemSoundWithCompletion(%u)", soundID);
+        if (completion) { void (^blk)(void) = (void (^)(void))completion; blk(); }
+        return;
     }
-    if (origPlaySound) {
-        origPlaySound(inSystemSoundID);
-    }
+    if (origPlaySoundWithCompletion) origPlaySoundWithCompletion(soundID, completion);
 }
 
-static void PKCReplaceSlotIfMatch(uintptr_t *slot,
-                                  const struct nlist_64 *symtab,
-                                  const char *strtab,
-                                  const uint32_t *indirectSymtab,
-                                  uint32_t indirectStart,
-                                  uint32_t slotIndex) {
+static void PKCReplaceSlotIfMatch(uintptr_t *slot, const struct nlist_64 *symtab,
+                                  const char *strtab, const uint32_t *indirectSymtab,
+                                  uint32_t indirectStart, uint32_t slotIndex,
+                                  const char *imageName) {
     uint32_t nsym = indirectSymtab[indirectStart + slotIndex];
     if (nsym == INDIRECT_SYMBOL_LOCAL || nsym == INDIRECT_SYMBOL_ABS) return;
     if (nsym > 0x00FFFFFF) return;
-
     const char *name = strtab + symtab[nsym].n_un.n_strx;
-    if (strcmp(name, "_AudioServicesPlaySystemSound") != 0) return;
+    uintptr_t replacement = 0;
+    if (strcmp(name, "_AudioServicesPlaySystemSound") == 0) replacement = (uintptr_t)&PKCHookedPlaySound;
+    else if (strcmp(name, "_AudioServicesPlayAlertSound") == 0) replacement = (uintptr_t)&PKCHookedPlayAlertSound;
+    else if (strcmp(name, "_AudioServicesPlaySystemSoundWithCompletion") == 0) replacement = (uintptr_t)&PKCHookedPlaySoundWithCompletion;
+    else return;
 
     long pageSize = sysconf(_SC_PAGESIZE);
     uintptr_t pageStart = ((uintptr_t)slot) & ~((uintptr_t)pageSize - 1);
     if (mprotect((void *)pageStart, (size_t)pageSize, PROT_READ | PROT_WRITE) != 0) {
-        NSLog(@"[PKCFocusVibe] mprotect failed at %p", (void *)pageStart);
+        PKCLog(@"mprotect failed at %p", (void *)pageStart);
         return;
     }
-    *slot = (uintptr_t)&PKCHookedPlaySound;
+    *slot = replacement;
     patchedSlotCount++;
-    NSLog(@"[PKCFocusVibe] patched PKC AudioServicesPlaySystemSound slot at %p", (void *)slot);
+    PKCLog(@"patched %s in %s at %p", name, imageName, (void *)slot);
 }
 
-static void PKCPatchPKC(void) {
-    uint32_t imageCount = _dyld_image_count();
-    for (uint32_t i = 0; i < imageCount; i++) {
-        const char *imageName = _dyld_get_image_name(i);
-        if (!imageName || !strstr(imageName, "PKCWeChatTools")) continue;
-
-        const struct mach_header_64 *header =
-            (const struct mach_header_64 *)_dyld_get_image_header(i);
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-        if (!header || header->magic != MH_MAGIC_64) continue;
-
-        const struct symtab_command *symtabCmd = NULL;
-        const struct dysymtab_command *dysymtabCmd = NULL;
-        const struct segment_command_64 *linkeditSeg = NULL;
-
-        uintptr_t addr = (uintptr_t)header + sizeof(struct mach_header_64);
-        for (uint32_t j = 0; j < header->ncmds; j++) {
-            const struct load_command *lc = (const struct load_command *)addr;
-            if (lc->cmd == LC_SYMTAB) {
-                symtabCmd = (const struct symtab_command *)lc;
-            } else if (lc->cmd == LC_DYSYMTAB) {
-                dysymtabCmd = (const struct dysymtab_command *)lc;
-            } else if (lc->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-                if (strcmp(seg->segname, "__LINKEDIT") == 0) linkeditSeg = seg;
-            }
-            addr += lc->cmdsize;
+static void PKCPatchImage(const struct mach_header_64 *header, intptr_t slide, const char *imageName) {
+    if (!header || header->magic != MH_MAGIC_64) return;
+    const struct symtab_command *symtabCmd = NULL;
+    const struct dysymtab_command *dysymtabCmd = NULL;
+    const struct segment_command_64 *linkeditSeg = NULL;
+    uintptr_t addr = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t j = 0; j < header->ncmds; j++) {
+        const struct load_command *lc = (const struct load_command *)addr;
+        if (lc->cmd == LC_SYMTAB) symtabCmd = (const struct symtab_command *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dysymtabCmd = (const struct dysymtab_command *)lc;
+        else if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkeditSeg = seg;
         }
-        if (!symtabCmd || !dysymtabCmd || !linkeditSeg) continue;
+        addr += lc->cmdsize;
+    }
+    if (!symtabCmd || !dysymtabCmd || !linkeditSeg) return;
 
-        // fishhook 标准公式：把文件偏移换算成运行时内存地址
-        uintptr_t linkeditBase =
-            (uintptr_t)slide + linkeditSeg->vmaddr - linkeditSeg->fileoff;
-        const struct nlist_64 *symtab =
-            (const struct nlist_64 *)(linkeditBase + symtabCmd->symoff);
-        const char *strtab = (const char *)(linkeditBase + symtabCmd->stroff);
-        const uint32_t *indirectSymtab =
-            (const uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
+    uintptr_t linkeditBase = (uintptr_t)slide + linkeditSeg->vmaddr - linkeditSeg->fileoff;
+    const struct nlist_64 *symtab = (const struct nlist_64 *)(linkeditBase + symtabCmd->symoff);
+    const char *strtab = (const char *)(linkeditBase + symtabCmd->stroff);
+    const uint32_t *indirectSymtab = (const uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
 
-        addr = (uintptr_t)header + sizeof(struct mach_header_64);
-        for (uint32_t j = 0; j < header->ncmds; j++) {
-            const struct load_command *lc = (const struct load_command *)addr;
-            if (lc->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-                const struct section_64 *sects = (const struct section_64 *)(seg + 1);
-                for (uint32_t k = 0; k < seg->nsects; k++) {
-                    const struct section_64 *s = &sects[k];
-                    uint8_t type = s->flags & SECTION_TYPE;
-                    if (type == S_LAZY_SYMBOL_POINTERS ||
-                        type == S_NON_LAZY_SYMBOL_POINTERS) {
-                        uintptr_t *slots = (uintptr_t *)(uintptr_t)(s->addr + slide);
-                        uint32_t n = (uint32_t)(s->size / sizeof(uintptr_t));
-                        for (uint32_t m = 0; m < n; m++) {
-                            PKCReplaceSlotIfMatch(&slots[m], symtab, strtab,
-                                                  indirectSymtab, s->reserved1, m);
-                        }
+    addr = (uintptr_t)header + sizeof(struct mach_header_64);
+    for (uint32_t j = 0; j < header->ncmds; j++) {
+        const struct load_command *lc = (const struct load_command *)addr;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+            for (uint32_t k = 0; k < seg->nsects; k++) {
+                const struct section_64 *s = &sects[k];
+                uint8_t type = s->flags & SECTION_TYPE;
+                if (type == S_LAZY_SYMBOL_POINTERS || type == S_NON_LAZY_SYMBOL_POINTERS) {
+                    uintptr_t *slots = (uintptr_t *)(uintptr_t)(s->addr + slide);
+                    uint32_t n = (uint32_t)(s->size / sizeof(uintptr_t));
+                    for (uint32_t m = 0; m < n; m++) {
+                        PKCReplaceSlotIfMatch(&slots[m], symtab, strtab, indirectSymtab,
+                                              s->reserved1, m, imageName);
                     }
                 }
             }
-            addr += lc->cmdsize;
+        }
+        addr += lc->cmdsize;
+    }
+}
+
+static void PKCScanAllImages(void) {
+    uint32_t imageCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imageCount; i++) {
+        const char *imageName = _dyld_get_image_name(i);
+        if (!imageName) continue;
+        if (strstr(imageName, "PKC") || strstr(imageName, "WeChatTools")) {
+            PKCLog(@"found image: %s", imageName);
+            PKCPatchImage((const struct mach_header_64 *)_dyld_get_image_header(i),
+                          _dyld_get_image_vmaddr_slide(i), imageName);
         }
     }
 }
 
-// 若还没授权读取专注状态，首次启动补一次授权请求（微信 Info.plist 已带
-// NSFocusStatusUsageDescription）。已授权则不会弹窗。
+static void PKCDyldImageCallback(const struct mach_header *mh, intptr_t slide) {
+    (void)mh; (void)slide;
+    PKCScanAllImages();
+    PKCHookFeedbackGenerators();
+}
+
+#pragma mark - Hook: Taptic Engine (PKC 真正的震动来源)
+
+static void PKCHookedImpactOccurred(id self, SEL _cmd) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed impactOccurred"); return; }
+    if (origImpactOccurred) ((void (*)(id, SEL))origImpactOccurred)(self, _cmd);
+}
+
+static void PKCHookedImpactWithIntensity(id self, SEL _cmd, double intensity) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed impactOccurredWithIntensity: %.2f", intensity); return; }
+    if (origImpactWithIntensity) ((void (*)(id, SEL, double))origImpactWithIntensity)(self, _cmd, intensity);
+}
+
+static void PKCHookedNotificationOccurred(id self, SEL _cmd, NSInteger type) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed notificationOccurred: %ld", (long)type); return; }
+    if (origNotificationOccurred) ((void (*)(id, SEL, NSInteger))origNotificationOccurred)(self, _cmd, type);
+}
+
+static void PKCHookFeedbackGenerators(void) {
+    Class impactCls = NSClassFromString(@"UIImpactFeedbackGenerator");
+    if (impactCls) {
+        SEL s1 = sel_registerName("impactOccurred");
+        Method m1 = class_getInstanceMethod(impactCls, s1);
+        if (m1 && !origImpactOccurred) {
+            origImpactOccurred = method_setImplementation(m1, (IMP)PKCHookedImpactOccurred);
+            PKCLog(@"hooked UIImpactFeedbackGenerator.impactOccurred");
+        }
+        SEL s2 = sel_registerName("impactOccurredWithIntensity:");
+        Method m2 = class_getInstanceMethod(impactCls, s2);
+        if (m2 && !origImpactWithIntensity) {
+            origImpactWithIntensity = method_setImplementation(m2, (IMP)PKCHookedImpactWithIntensity);
+            PKCLog(@"hooked UIImpactFeedbackGenerator.impactOccurredWithIntensity:");
+        }
+    } else {
+        PKCLog(@"UIImpactFeedbackGenerator class not available yet");
+    }
+
+    Class notifCls = NSClassFromString(@"UINotificationFeedbackGenerator");
+    if (notifCls) {
+        SEL s3 = sel_registerName("notificationOccurred:");
+        Method m3 = class_getInstanceMethod(notifCls, s3);
+        if (m3 && !origNotificationOccurred) {
+            origNotificationOccurred = method_setImplementation(m3, (IMP)PKCHookedNotificationOccurred);
+            PKCLog(@"hooked UINotificationFeedbackGenerator.notificationOccurred:");
+        }
+    }
+}
+
 static void PKCEnsureFocusAuthorization(void) {
     dlopen("/System/Library/Frameworks/Intents.framework/Intents", RTLD_LAZY);
     Class centerCls = NSClassFromString(@"INFocusStatusCenter");
     if (!centerCls) return;
     id center = [centerCls performSelector:@selector(defaultCenter)];
     if (!center) return;
-
     NSNumber *auth = [center valueForKey:@"authorizationStatus"];
-    if (auth && auth.integerValue == 0) {  // INFocusStatusAuthorizationStatusNotDetermined
+    PKCLog(@"initial focus auth status = %@", auth);
+    if (auth && auth.integerValue == 0) {
         SEL sel = @selector(requestAuthorizationWithCompletionHandler:);
         if ([center respondsToSelector:sel]) {
             void (*sendAuth)(id, SEL, void (^)(NSInteger)) =
                 (void (*)(id, SEL, void (^)(NSInteger)))objc_msgSend;
             sendAuth(center, sel, ^(NSInteger status) {
-                NSLog(@"[PKCFocusVibe] focus auth status=%ld", (long)status);
+                PKCLog(@"focus auth result status=%ld", (long)status);
             });
         }
     }
@@ -172,11 +277,27 @@ static void PKCEnsureFocusAuthorization(void) {
 
 __attribute__((constructor)) static void PKCTweakInit(void) {
     origPlaySound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSound");
-    if (!origPlaySound) {
-        NSLog(@"[PKCFocusVibe] AudioServicesPlaySystemSound not found, abort");
-        return;
-    }
+    origPlayAlertSound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlayAlertSound");
+    origPlaySoundWithCompletion = (PKCPlaySoundCompletionFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSoundWithCompletion");
+    PKCLog(@"init: Sound=%p Alert=%p WithCompletion=%p", (void *)origPlaySound,
+           (void *)origPlayAlertSound, (void *)origPlaySoundWithCompletion);
+
     PKCEnsureFocusAuthorization();
-    PKCPatchPKC();
-    NSLog(@"[PKCFocusVibe] init done, slots patched = %d", patchedSlotCount);
+    _dyld_register_for_image_load_notifications(PKCDyldImageCallback);
+    PKCHookFeedbackGenerators();
+    PKCScanAllImages();
+    PKCLog(@"init done, slots patched = %d", patchedSlotCount);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        PKCHookFeedbackGenerators();
+        PKCScanAllImages();
+        PKCLog(@"delayed 2s rescan, slots patched = %d", patchedSlotCount);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        PKCHookFeedbackGenerators();
+        PKCScanAllImages();
+        PKCLog(@"delayed 8s rescan, slots patched = %d", patchedSlotCount);
+    });
 }
