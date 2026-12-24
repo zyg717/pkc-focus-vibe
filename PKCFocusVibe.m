@@ -79,7 +79,6 @@ static BOOL PKCIsFocused(void) {
     id center = [centerCls performSelector:@selector(defaultCenter)];
     if (!center) return NO;
 
-    NSInteger auth = [[center valueForKey:@"authorizationStatus"] integerValue];
     id status = [center performSelector:@selector(focusStatus)];
     BOOL focused = NO;
 
@@ -138,6 +137,7 @@ static void PKCReplaceSlotIfMatch(uintptr_t *slot, const struct nlist_64 *symtab
         PKCLog(@"mprotect failed at %p", (void *)pageStart);
         return;
     }
+    if (*slot == replacement) return;  // 已 patch，避免重复计数
     *slot = replacement;
     patchedSlotCount++;
     PKCLog(@"patched %s in %s at %p", name, imageName, (void *)slot);
@@ -225,20 +225,31 @@ static void PKCHookedNotificationOccurred(id self, SEL _cmd, NSInteger type) {
     if (origNotificationOccurred) ((void (*)(id, SEL, NSInteger))origNotificationOccurred)(self, _cmd, type);
 }
 
+// 在目标类自身加覆盖实现，避免 method_setImplementation 误改父类实现
+static IMP PKCSwizzleInstanceMethod(Class cls, SEL sel, IMP replacement) {
+    if (!cls || !sel) return NULL;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NULL;
+    IMP orig = method_getImplementation(m);
+    if (orig == replacement) return orig;
+    if (class_addMethod(cls, sel, replacement, method_getTypeEncoding(m))) {
+        return orig;
+    }
+    return method_setImplementation(m, replacement);
+}
+
 static void PKCHookFeedbackGenerators(void) {
     Class impactCls = NSClassFromString(@"UIImpactFeedbackGenerator");
     if (impactCls) {
         SEL s1 = sel_registerName("impactOccurred");
-        Method m1 = class_getInstanceMethod(impactCls, s1);
-        if (m1 && !origImpactOccurred) {
-            origImpactOccurred = method_setImplementation(m1, (IMP)PKCHookedImpactOccurred);
-            PKCLog(@"hooked UIImpactFeedbackGenerator.impactOccurred");
+        if (!origImpactOccurred) {
+            origImpactOccurred = PKCSwizzleInstanceMethod(impactCls, s1, (IMP)PKCHookedImpactOccurred);
+            if (origImpactOccurred) PKCLog(@"hooked UIImpactFeedbackGenerator.impactOccurred");
         }
         SEL s2 = sel_registerName("impactOccurredWithIntensity:");
-        Method m2 = class_getInstanceMethod(impactCls, s2);
-        if (m2 && !origImpactWithIntensity) {
-            origImpactWithIntensity = method_setImplementation(m2, (IMP)PKCHookedImpactWithIntensity);
-            PKCLog(@"hooked UIImpactFeedbackGenerator.impactOccurredWithIntensity:");
+        if (!origImpactWithIntensity) {
+            origImpactWithIntensity = PKCSwizzleInstanceMethod(impactCls, s2, (IMP)PKCHookedImpactWithIntensity);
+            if (origImpactWithIntensity) PKCLog(@"hooked UIImpactFeedbackGenerator.impactOccurredWithIntensity:");
         }
     } else {
         PKCLog(@"UIImpactFeedbackGenerator class not available yet");
@@ -247,10 +258,9 @@ static void PKCHookFeedbackGenerators(void) {
     Class notifCls = NSClassFromString(@"UINotificationFeedbackGenerator");
     if (notifCls) {
         SEL s3 = sel_registerName("notificationOccurred:");
-        Method m3 = class_getInstanceMethod(notifCls, s3);
-        if (m3 && !origNotificationOccurred) {
-            origNotificationOccurred = method_setImplementation(m3, (IMP)PKCHookedNotificationOccurred);
-            PKCLog(@"hooked UINotificationFeedbackGenerator.notificationOccurred:");
+        if (!origNotificationOccurred) {
+            origNotificationOccurred = PKCSwizzleInstanceMethod(notifCls, s3, (IMP)PKCHookedNotificationOccurred);
+            if (origNotificationOccurred) PKCLog(@"hooked UINotificationFeedbackGenerator.notificationOccurred:");
         }
     }
 }
@@ -283,7 +293,8 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
            (void *)origPlayAlertSound, (void *)origPlaySoundWithCompletion);
 
     PKCEnsureFocusAuthorization();
-    _dyld_register_for_image_load_notifications(PKCDyldImageCallback);
+    // 公开 API：注册镜像加载回调，并对已加载镜像立即回调一次
+    _dyld_register_func_for_add_image(PKCDyldImageCallback);
     PKCHookFeedbackGenerators();
     PKCScanAllImages();
     PKCLog(@"init done, slots patched = %d", patchedSlotCount);
