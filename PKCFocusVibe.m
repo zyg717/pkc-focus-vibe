@@ -81,18 +81,24 @@ static BOOL PKCIsFocused(void) {
 
     id status = [center performSelector:@selector(focusStatus)];
     BOOL focused = NO;
+    id rawValue = nil;
 
+    // 注意：INFocusStatus.isFocused 返回 NSNumber * (BOOL 包装对象)，不能当 BOOL 标量接收，
+    // 否则 arm64 上非空对象指针会被当成 YES，导致永远判定为专注模式。
     if (status && [status respondsToSelector:@selector(isFocused)]) {
-        focused = ((BOOL (*)(id, SEL))objc_msgSend)(status, @selector(isFocused));
-    } else if (status) {
+        rawValue = ((id (*)(id, SEL))objc_msgSend)(status, @selector(isFocused));
+    }
+    if (rawValue == nil && status) {
         for (NSString *key in @[@"isFocused", @"focused"]) {
-            id value = [status valueForKey:key];
-            if ([value isKindOfClass:[NSNumber class]]) {
-                focused = ((NSNumber *)value).boolValue;
-                break;
-            }
+            id v = [status valueForKey:key];
+            if (v) { rawValue = v; break; }
         }
     }
+    if ([rawValue isKindOfClass:[NSNumber class]]) {
+        focused = ((NSNumber *)rawValue).boolValue;
+    }
+    NSNumber *auth = [center valueForKey:@"authorizationStatus"];
+    PKCLog(@"focus check: auth=%@ isFocused=%d raw=%@", auth, (int)focused, rawValue);
     return focused;
 }
 
