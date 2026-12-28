@@ -1,14 +1,15 @@
-// PKCFocusVibe.m (v4)
+// PKCFocusVibe.m (v5)
 // 让 PKCWeChatTools 的「启用震动提醒」跟随 iOS 专注模式 / 免打扰：
-//   未开免打扰 -> 正常震动 + 通知
-//   已开免打扰 -> 不震动、不响提示音（通知本身由 iOS 静默）
+//   未开免打扰 -> 正常震动 + 通知 + 通知音
+//   已开免打扰 -> 不震动、不响 PKC 提示音（通知本身由 iOS 静默）
 //
-// v4 关键改进：
-//   1. 所有 hook 先校验调用者地址是否落在 PKC dylib 镜像内，非 PKC 调用一律原样放行，
-//      微信主程序与系统通话的触感/音频完全不受影响。
-//   2. 补拦 PKC 的第二条声音链路：AVAudioPlayer.play（AVAudioSessionCategoryPlayback
-//      不受侧边静音键管，v3 漏掉导致免打扰下仍有通知声）。
-//   3. isFocused 用 NSNumber * 接收再 boolValue（v3 修复）。
+// v5 关键改进（相对 v4）：
+//   1. 移除全局 AVAudioPlayer.play swizzle（v4 实测导致非免打扰下通知音消失）。
+//   2. 改为只 hook PKC 镜像内类自身实现的音频入口方法：
+//      playAudio:title:body: / playAudioForPath: / playAudioForResource: / playBlankAudio，
+//      通过 class_getImageName 限定在 PKC dylib 内，对系统播放器和微信主程序零影响。
+//   3. 保留 v4 的调用者地址校验（Taptic hook 仅限 PKC 调用者，解决了通话权限问题）。
+//   4. isFocused 用 NSNumber * 接收再 boolValue（v3 修复）。
 // 零外部依赖：不硬链接 UIKit / Intents / AVFoundation，运行时 NSClassFromString + dlsym。
 
 #import <Foundation/Foundation.h>
@@ -20,6 +21,7 @@
 #import <dlfcn.h>
 #import <sys/mman.h>
 #import <unistd.h>
+#import <stdlib.h>
 #import <string.h>
 #import <stdint.h>
 #import <pthread.h>
@@ -35,13 +37,17 @@ static PKCPlaySoundCompletionFn origPlaySoundWithCompletion = NULL;
 static IMP origImpactOccurred = NULL;
 static IMP origImpactWithIntensity = NULL;
 static IMP origNotificationOccurred = NULL;
-static IMP origAVAudioPlayerPlay = NULL;
+
+static IMP origPKCPlayAudioTitleBody = NULL;
+static IMP origPKCPlayAudioForPath = NULL;
+static IMP origPKCPlayAudioForResource = NULL;
+static IMP origPKCPlayBlankAudio = NULL;
 
 static pthread_mutex_t PKCLogLock = PTHREAD_MUTEX_INITIALIZER;
 static int patchedSlotCount = 0;
 
 static void PKCHookFeedbackGenerators(void);
-static void PKCHookAVAudioPlayer(void);
+static void PKCHookPKCAudioMethods(void);
 
 static void PKCLog(NSString *fmt, ...) {
     va_list args;
@@ -257,7 +263,7 @@ static void PKCDyldImageCallback(const struct mach_header *mh, intptr_t slide) {
     PKCClearImageCache();
     PKCScanAllImages();
     PKCHookFeedbackGenerators();
-    PKCHookAVAudioPlayer();
+    PKCHookPKCAudioMethods();
 }
 
 #pragma mark - Hook: Taptic Engine (PKC 真正的震动来源)
@@ -289,32 +295,78 @@ static void PKCHookedNotificationOccurred(id self, SEL _cmd, NSInteger type) {
     if (origNotificationOccurred) ((void (*)(id, SEL, NSInteger))origNotificationOccurred)(self, _cmd, type);
 }
 
-// PKC 的第二条声音链路：AVAudioPlayer + AVAudioSessionCategoryPlayback（不受静音键管）
-static void PKCHookedAVAudioPlayerPlay(id self, SEL _cmd) {
-    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
-    if (PKCAddressInPKCImage(caller) && PKCIsFocused()) {
-        PKCLog(@"suppressed PKC AVAudioPlayer.play");
-        return;
+#pragma mark - Hook: PKC 自有音频入口（仅限 PKC 镜像内类，不碰系统 AVAudioPlayer）
+
+// arm64 ABI：以 id 返回可兼容原方法 void / BOOL / id 返回，x0 原样透传。
+static id PKCHookedPlayAudioTitleBody(id self, SEL _cmd, id a1, id a2, id a3) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed PKC playAudio:title:body:"); return nil; }
+    if (origPKCPlayAudioTitleBody) {
+        return ((id (*)(id, SEL, id, id, id))origPKCPlayAudioTitleBody)(self, _cmd, a1, a2, a3);
     }
-    if (origAVAudioPlayerPlay) ((void (*)(id, SEL))origAVAudioPlayerPlay)(self, _cmd);
+    return nil;
 }
 
-static void PKCHookAVAudioPlayer(void) {
-    if (origAVAudioPlayerPlay) return;
-    dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
-    Class cls = NSClassFromString(@"AVAudioPlayer");
-    if (!cls) return;
-    SEL sel = sel_registerName("play");
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
-    IMP orig = method_getImplementation(m);
-    if (orig == (IMP)PKCHookedAVAudioPlayerPlay) return;
-    if (class_addMethod(cls, sel, (IMP)PKCHookedAVAudioPlayerPlay, method_getTypeEncoding(m))) {
-        origAVAudioPlayerPlay = orig;
-    } else {
-        origAVAudioPlayerPlay = method_setImplementation(m, (IMP)PKCHookedAVAudioPlayerPlay);
+static id PKCHookedPlayAudioForPath(id self, SEL _cmd, id a1) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed PKC playAudioForPath:"); return nil; }
+    if (origPKCPlayAudioForPath) {
+        return ((id (*)(id, SEL, id))origPKCPlayAudioForPath)(self, _cmd, a1);
     }
-    PKCLog(@"hooked AVAudioPlayer.play (PKC-origin only)");
+    return nil;
+}
+
+static id PKCHookedPlayAudioForResource(id self, SEL _cmd, id a1) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed PKC playAudioForResource:"); return nil; }
+    if (origPKCPlayAudioForResource) {
+        return ((id (*)(id, SEL, id))origPKCPlayAudioForResource)(self, _cmd, a1);
+    }
+    return nil;
+}
+
+static id PKCHookedPlayBlankAudio(id self, SEL _cmd) {
+    if (PKCIsFocused()) { PKCLog(@"suppressed PKC playBlankAudio"); return nil; }
+    if (origPKCPlayBlankAudio) {
+        return ((id (*)(id, SEL))origPKCPlayBlankAudio)(self, _cmd);
+    }
+    return nil;
+}
+
+static void PKCHookPKCMethodOnClass(Class cls, const char *selName, IMP replacement, IMP *outOrig) {
+    if (!cls || !outOrig || *outOrig) return;
+    SEL sel = sel_registerName(selName);
+    // 仅 hook 该类自身实现的方法，避免误改父类
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    BOOL own = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(list[i]) == sel) { own = YES; break; }
+    }
+    free(list);
+    if (!own) return;
+    Method m = class_getInstanceMethod(cls, sel);
+    IMP orig = method_getImplementation(m);
+    if (orig == replacement) return;
+    *outOrig = method_setImplementation(m, replacement);
+    PKCLog(@"hooked PKC %s on %s", selName, class_getName(cls));
+}
+
+static void PKCHookPKCAudioMethods(void) {
+    if (origPKCPlayAudioTitleBody && origPKCPlayAudioForPath &&
+        origPKCPlayAudioForResource && origPKCPlayBlankAudio) return;
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return;
+    Class *classes = (Class *)calloc((size_t)count, sizeof(Class));
+    if (!classes) return;
+    objc_getClassList(classes, count);
+    for (int i = 0; i < count; i++) {
+        Class cls = classes[i];
+        const char *img = class_getImageName(cls);
+        if (!img || (!strstr(img, "PKC") && !strstr(img, "WeChatTools"))) continue;
+        PKCHookPKCMethodOnClass(cls, "playAudio:title:body:", (IMP)PKCHookedPlayAudioTitleBody, &origPKCPlayAudioTitleBody);
+        PKCHookPKCMethodOnClass(cls, "playAudioForPath:", (IMP)PKCHookedPlayAudioForPath, &origPKCPlayAudioForPath);
+        PKCHookPKCMethodOnClass(cls, "playAudioForResource:", (IMP)PKCHookedPlayAudioForResource, &origPKCPlayAudioForResource);
+        PKCHookPKCMethodOnClass(cls, "playBlankAudio", (IMP)PKCHookedPlayBlankAudio, &origPKCPlayBlankAudio);
+    }
+    free(classes);
 }
 
 // 在目标类自身加覆盖实现，避免 method_setImplementation 误改父类实现
@@ -388,21 +440,21 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
     // 公开 API：注册镜像加载回调，并对已加载镜像立即回调一次
     _dyld_register_func_for_add_image(PKCDyldImageCallback);
     PKCHookFeedbackGenerators();
-    PKCHookAVAudioPlayer();
+    PKCHookPKCAudioMethods();
     PKCScanAllImages();
     PKCLog(@"init done, slots patched = %d", patchedSlotCount);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
-        PKCHookAVAudioPlayer();
+        PKCHookPKCAudioMethods();
         PKCScanAllImages();
         PKCLog(@"delayed 2s rescan, slots patched = %d", patchedSlotCount);
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
-        PKCHookAVAudioPlayer();
+        PKCHookPKCAudioMethods();
         PKCScanAllImages();
         PKCLog(@"delayed 8s rescan, slots patched = %d", patchedSlotCount);
     });
