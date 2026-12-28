@@ -1,18 +1,23 @@
-// PKCFocusVibe.m (v6)
-// 目标行为（按用户实测图定义）：
-//   侧边响铃/静音开关 = 静音模式 开 -> 收到消息不响 PKC 通知音（震动照常，符合 iOS 静音语义）
-//   侧边响铃/静音开关 = 铃声     -> 收到消息有 PKC 通知音
-//   专注/免打扰 开              -> 不震动、不响 PKC 提示音
+// PKCFocusVibe.m (v7)
+// 诊断收敛版：先恢复 PKC 原生后台通知音链路，再定位静音跟随问题。
 //
-// v6 关键改进（相对 v5）：
-//   1. 新增 PKCIsSystemSilent()：复用 PKC 自带单例的 isSilentMode 判定（PKC 音频管理类
-//      RHHksrbwudqmimconvegyqj 的 +shared / -isSilentMode），让通知音跟随系统响铃/静音开关。
-//      这解决「通知声与苹果侧边键不同步、时灵时不灵」——PKC 用 AVAudioSessionCategoryPlayback
-//      （不受静音键管）播放系统音效文件，需由 tweak 显式门控。
-//   2. 不改 AVAudioSession category：PKC 的 playBlankAudio 依赖 Playback 类别做后台保活，
-//      改类别会破坏后台，因此只在音频入口做播放门控；playBlankAudio 不受静音门控影响。
-//   3. 沿用 v5：只 hook PKC 镜像内类自身实现的音频入口；Taptic hook 带调用者地址校验；
-//      isFocused 用 NSNumber * 接收再 boolValue。
+// 用户实测：v6 下「铃声」状态后台/锁屏收消息无通知音，但停留在微信（前台）时
+// 有通知铃音。PKC 二进制里同时存在：
+//   applicationState / beginBackgroundTaskWithExpirationHandler: / endBackgroundTask:
+//   setCategory:withOptions:error: / setActive:error: / playBlankAudio / isSilentMode
+// 说明后台收消息走「起后台任务 -> 激活 AVAudioSession -> 播空白音频保活 -> 播通知音」，
+// 前台时 App 本就活跃，直接 AVAudioPlayer 播放，所以有声。
+//
+// 时间线证据：v3（无任何音频 hook）后台有通知音；v4（全局 AVAudioPlayer.play hook）
+// 起后台通知音失灵；v5/v6（hook PKC 镜像内 playAudio*/playBlankAudio）仍失灵。
+// 结论：任何对播放路径的 swizzle 都会干扰这条脆弱的后台音频链。
+//
+// v7 做法：完全移除 v5/v6 引入的 4 个 PKC 音频方法 swizzle（尤其 playBlankAudio，
+// 它在 v6 的专注模式下被抑制，会直接掐断后台保活），回到 v3 基线：
+//   - Taptic hook 带调用者地址校验（保住通话权限修复）
+//   - AudioServices slot patch 仅按专注模式抑制
+//   - isFocused 用 NSNumber * 接收再 boolValue
+// 新增应用状态 / 静音判定 / 专注判定诊断日志，用于下一轮定位。
 // 零外部依赖：不硬链接 UIKit / Intents / AVFoundation，运行时 NSClassFromString + dlsym。
 
 #import <Foundation/Foundation.h>
@@ -41,16 +46,11 @@ static IMP origImpactOccurred = NULL;
 static IMP origImpactWithIntensity = NULL;
 static IMP origNotificationOccurred = NULL;
 
-static IMP origPKCPlayAudioTitleBody = NULL;
-static IMP origPKCPlayAudioForPath = NULL;
-static IMP origPKCPlayAudioForResource = NULL;
-static IMP origPKCPlayBlankAudio = NULL;
-
 static pthread_mutex_t PKCLogLock = PTHREAD_MUTEX_INITIALIZER;
 static int patchedSlotCount = 0;
 
 static void PKCHookFeedbackGenerators(void);
-static void PKCHookPKCAudioMethods(void);
+static void PKCLogDiagnostics(const char *stage);
 
 static void PKCLog(NSString *fmt, ...) {
     va_list args;
@@ -155,7 +155,7 @@ static BOOL PKCIsFocused(void) {
     return focused;
 }
 
-#pragma mark - 系统响铃/静音开关（复用 PKC 自带 isSilentMode 判定）
+#pragma mark - 系统响铃/静音开关（复用 PKC 自带 isSilentMode 判定，仅用于诊断）
 
 // 找到 PKC 镜像内实现了 -isSilentMode 且有 +shared/+sharedInstance 的音频管理类
 static Class PKCSilentModeClass(void) {
@@ -184,7 +184,7 @@ static Class PKCSilentModeClass(void) {
 static BOOL PKCIsSystemSilent(void) {
     static id shared = nil;
     Class cls = PKCSilentModeClass();
-    if (!cls) return NO;
+    if (!cls) { PKCLog(@"silent mode class: NOT FOUND"); return NO; }
     if (!shared) {
         SEL s = sel_registerName("shared");
         if (!class_getClassMethod(cls, s)) s = sel_registerName("sharedInstance");
@@ -204,11 +204,19 @@ static BOOL PKCIsSystemSilent(void) {
     return silent;
 }
 
-// 通知音门控：专注/免打扰 或 侧边静音键静音 时都不播放
-static BOOL PKCShouldSuppressSound(void) {
-    if (PKCIsFocused()) return YES;
-    if (PKCIsSystemSilent()) return YES;
-    return NO;
+// 诊断日志：记录应用前后台状态 / 专注 / PKC 静音判定，便于定位后台无声问题
+static void PKCLogDiagnostics(const char *stage) {
+    NSInteger state = -1;
+    Class appCls = NSClassFromString(@"UIApplication");
+    if (appCls) {
+        SEL sharedSel = sel_registerName("sharedApplication");
+        id app = ((id (*)(id, SEL))objc_msgSend)((id)appCls, sharedSel);
+        if (app && [app respondsToSelector:@selector(applicationState)]) {
+            state = (NSInteger)((NSInteger (*)(id, SEL))objc_msgSend)(app, @selector(applicationState));
+        }
+    }
+    PKCLog(@"diag %s: appState=%ld focused=%d silent=%d patchedSlots=%d",
+           stage, (long)state, (int)PKCIsFocused(), (int)PKCIsSystemSilent(), patchedSlotCount);
 }
 
 #pragma mark - Hook: AudioServices (PKC 提示音/系统震动)
@@ -322,7 +330,6 @@ static void PKCDyldImageCallback(const struct mach_header *mh, intptr_t slide) {
     PKCClearImageCache();
     PKCScanAllImages();
     PKCHookFeedbackGenerators();
-    PKCHookPKCAudioMethods();
 }
 
 #pragma mark - Hook: Taptic Engine (PKC 真正的震动来源)
@@ -352,81 +359,6 @@ static void PKCHookedNotificationOccurred(id self, SEL _cmd, NSInteger type) {
         return;
     }
     if (origNotificationOccurred) ((void (*)(id, SEL, NSInteger))origNotificationOccurred)(self, _cmd, type);
-}
-
-#pragma mark - Hook: PKC 自有音频入口（仅限 PKC 镜像内类，不碰系统 AVAudioPlayer）
-
-// arm64 ABI：以 id 返回可兼容原方法 void / BOOL / id 返回，x0 原样透传。
-static id PKCHookedPlayAudioTitleBody(id self, SEL _cmd, id a1, id a2, id a3) {
-    if (PKCShouldSuppressSound()) { PKCLog(@"suppressed PKC playAudio:title:body:"); return nil; }
-    if (origPKCPlayAudioTitleBody) {
-        return ((id (*)(id, SEL, id, id, id))origPKCPlayAudioTitleBody)(self, _cmd, a1, a2, a3);
-    }
-    return nil;
-}
-
-static id PKCHookedPlayAudioForPath(id self, SEL _cmd, id a1) {
-    if (PKCShouldSuppressSound()) { PKCLog(@"suppressed PKC playAudioForPath:"); return nil; }
-    if (origPKCPlayAudioForPath) {
-        return ((id (*)(id, SEL, id))origPKCPlayAudioForPath)(self, _cmd, a1);
-    }
-    return nil;
-}
-
-static id PKCHookedPlayAudioForResource(id self, SEL _cmd, id a1) {
-    if (PKCShouldSuppressSound()) { PKCLog(@"suppressed PKC playAudioForResource:"); return nil; }
-    if (origPKCPlayAudioForResource) {
-        return ((id (*)(id, SEL, id))origPKCPlayAudioForResource)(self, _cmd, a1);
-    }
-    return nil;
-}
-
-// playBlankAudio 是后台保活用的空白音频，无声音；只按专注模式抑制，避免破坏后台
-static id PKCHookedPlayBlankAudio(id self, SEL _cmd) {
-    if (PKCIsFocused()) { PKCLog(@"suppressed PKC playBlankAudio"); return nil; }
-    if (origPKCPlayBlankAudio) {
-        return ((id (*)(id, SEL))origPKCPlayBlankAudio)(self, _cmd);
-    }
-    return nil;
-}
-
-static void PKCHookPKCMethodOnClass(Class cls, const char *selName, IMP replacement, IMP *outOrig) {
-    if (!cls || !outOrig || *outOrig) return;
-    SEL sel = sel_registerName(selName);
-    // 仅 hook 该类自身实现的方法，避免误改父类
-    unsigned int count = 0;
-    Method *list = class_copyMethodList(cls, &count);
-    BOOL own = NO;
-    for (unsigned int i = 0; i < count; i++) {
-        if (method_getName(list[i]) == sel) { own = YES; break; }
-    }
-    free(list);
-    if (!own) return;
-    Method m = class_getInstanceMethod(cls, sel);
-    IMP orig = method_getImplementation(m);
-    if (orig == replacement) return;
-    *outOrig = method_setImplementation(m, replacement);
-    PKCLog(@"hooked PKC %s on %s", selName, class_getName(cls));
-}
-
-static void PKCHookPKCAudioMethods(void) {
-    if (origPKCPlayAudioTitleBody && origPKCPlayAudioForPath &&
-        origPKCPlayAudioForResource && origPKCPlayBlankAudio) return;
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) return;
-    Class *classes = (Class *)calloc((size_t)count, sizeof(Class));
-    if (!classes) return;
-    objc_getClassList(classes, count);
-    for (int i = 0; i < count; i++) {
-        Class cls = classes[i];
-        const char *img = class_getImageName(cls);
-        if (!img || (!strstr(img, "PKC") && !strstr(img, "WeChatTools"))) continue;
-        PKCHookPKCMethodOnClass(cls, "playAudio:title:body:", (IMP)PKCHookedPlayAudioTitleBody, &origPKCPlayAudioTitleBody);
-        PKCHookPKCMethodOnClass(cls, "playAudioForPath:", (IMP)PKCHookedPlayAudioForPath, &origPKCPlayAudioForPath);
-        PKCHookPKCMethodOnClass(cls, "playAudioForResource:", (IMP)PKCHookedPlayAudioForResource, &origPKCPlayAudioForResource);
-        PKCHookPKCMethodOnClass(cls, "playBlankAudio", (IMP)PKCHookedPlayBlankAudio, &origPKCPlayBlankAudio);
-    }
-    free(classes);
 }
 
 // 在目标类自身加覆盖实现，避免 method_setImplementation 误改父类实现
@@ -493,29 +425,29 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
     origPlaySound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSound");
     origPlayAlertSound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlayAlertSound");
     origPlaySoundWithCompletion = (PKCPlaySoundCompletionFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSoundWithCompletion");
-    PKCLog(@"init: Sound=%p Alert=%p WithCompletion=%p", (void *)origPlaySound,
+    PKCLog(@"init v7 (no audio hooks): Sound=%p Alert=%p WithCompletion=%p", (void *)origPlaySound,
            (void *)origPlayAlertSound, (void *)origPlaySoundWithCompletion);
 
     PKCEnsureFocusAuthorization();
     // 公开 API：注册镜像加载回调，并对已加载镜像立即回调一次
     _dyld_register_func_for_add_image(PKCDyldImageCallback);
     PKCHookFeedbackGenerators();
-    PKCHookPKCAudioMethods();
     PKCScanAllImages();
     PKCLog(@"init done, slots patched = %d", patchedSlotCount);
+    PKCLogDiagnostics("init");
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
-        PKCHookPKCAudioMethods();
         PKCScanAllImages();
         PKCLog(@"delayed 2s rescan, slots patched = %d", patchedSlotCount);
+        PKCLogDiagnostics("2s");
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
-        PKCHookPKCAudioMethods();
         PKCScanAllImages();
         PKCLog(@"delayed 8s rescan, slots patched = %d", patchedSlotCount);
+        PKCLogDiagnostics("8s");
     });
 }
