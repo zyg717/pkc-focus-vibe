@@ -1,14 +1,15 @@
-// PKCFocusVibe.m (v3)
+// PKCFocusVibe.m (v4)
 // 让 PKCWeChatTools 的「启用震动提醒」跟随 iOS 专注模式 / 免打扰：
 //   未开免打扰 -> 正常震动 + 通知
-//   已开免打扰 -> 不震动（通知本身由 iOS 静默）
+//   已开免打扰 -> 不震动、不响提示音（通知本身由 iOS 静默）
 //
-// 依据 PKCWeChatTools_0.9-6.dylib 实际符号表：
-//   震动走 UIImpactFeedbackGenerator / UINotificationFeedbackGenerator
-//   (impactOccurred / impactOccurredWithIntensity: / notificationOccurred:)
-//   以及 AudioServicesPlaySystemSound（提示音/系统震动）
-// v3 同时 hook 这两条路径；只在 isFocused=YES 时吞掉，平时放行原实现。
-// 零外部依赖：不硬链接 UIKit / Intents，运行时 NSClassFromString + dlsym。
+// v4 关键改进：
+//   1. 所有 hook 先校验调用者地址是否落在 PKC dylib 镜像内，非 PKC 调用一律原样放行，
+//      微信主程序与系统通话的触感/音频完全不受影响。
+//   2. 补拦 PKC 的第二条声音链路：AVAudioPlayer.play（AVAudioSessionCategoryPlayback
+//      不受侧边静音键管，v3 漏掉导致免打扰下仍有通知声）。
+//   3. isFocused 用 NSNumber * 接收再 boolValue（v3 修复）。
+// 零外部依赖：不硬链接 UIKit / Intents / AVFoundation，运行时 NSClassFromString + dlsym。
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -34,11 +35,13 @@ static PKCPlaySoundCompletionFn origPlaySoundWithCompletion = NULL;
 static IMP origImpactOccurred = NULL;
 static IMP origImpactWithIntensity = NULL;
 static IMP origNotificationOccurred = NULL;
+static IMP origAVAudioPlayerPlay = NULL;
 
 static pthread_mutex_t PKCLogLock = PTHREAD_MUTEX_INITIALIZER;
 static int patchedSlotCount = 0;
 
 static void PKCHookFeedbackGenerators(void);
+static void PKCHookAVAudioPlayer(void);
 
 static void PKCLog(NSString *fmt, ...) {
     va_list args;
@@ -64,6 +67,47 @@ static void PKCLog(NSString *fmt, ...) {
     } @catch (NSException *e) {
     }
     pthread_mutex_unlock(&PKCLogLock);
+}
+
+// PKC 镜像 __TEXT 范围缓存：slide 在进程生命周期内不变；镜像变动时由 dyld 回调清零重算
+static uintptr_t pkcTextStart = 0;
+static uintptr_t pkcTextEnd = 0;
+
+static void PKCClearImageCache(void) {
+    pkcTextStart = 0;
+    pkcTextEnd = 0;
+}
+
+// 判断地址是否位于 PKCWeChatTools 镜像的 __TEXT 段内（用于把 hook 影响面限制在 PKC 插件）
+static BOOL PKCAddressInPKCImage(uintptr_t addr) {
+    if (pkcTextStart == 0) {
+        uint32_t count = _dyld_image_count();
+        for (uint32_t i = 0; i < count; i++) {
+            const char *name = _dyld_get_image_name(i);
+            if (!name) continue;
+            if (!strstr(name, "PKC") && !strstr(name, "WeChatTools")) continue;
+            const struct mach_header_64 *mh =
+                (const struct mach_header_64 *)_dyld_get_image_header(i);
+            if (!mh || mh->magic != MH_MAGIC_64) continue;
+            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+            uintptr_t p = (uintptr_t)mh + sizeof(struct mach_header_64);
+            for (uint32_t j = 0; j < mh->ncmds; j++) {
+                const struct load_command *lc = (const struct load_command *)p;
+                if (lc->cmd == LC_SEGMENT_64) {
+                    const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                    if (strcmp(seg->segname, "__TEXT") == 0) {
+                        pkcTextStart = (uintptr_t)(seg->vmaddr + slide);
+                        pkcTextEnd = pkcTextStart + (uintptr_t)seg->vmsize;
+                        break;
+                    }
+                }
+                p += lc->cmdsize;
+            }
+            if (pkcTextStart != 0) break;
+        }
+    }
+    if (pkcTextStart == 0) return NO;  // PKC 镜像尚未加载，此次不拦截
+    return (addr >= pkcTextStart && addr < pkcTextEnd);
 }
 
 // 读取 iOS 专注模式状态（iOS 15+）。运行时 dlopen Intents，不硬链接。
@@ -210,25 +254,67 @@ static void PKCScanAllImages(void) {
 
 static void PKCDyldImageCallback(const struct mach_header *mh, intptr_t slide) {
     (void)mh; (void)slide;
+    PKCClearImageCache();
     PKCScanAllImages();
     PKCHookFeedbackGenerators();
+    PKCHookAVAudioPlayer();
 }
 
 #pragma mark - Hook: Taptic Engine (PKC 真正的震动来源)
 
 static void PKCHookedImpactOccurred(id self, SEL _cmd) {
-    if (PKCIsFocused()) { PKCLog(@"suppressed impactOccurred"); return; }
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (PKCAddressInPKCImage(caller) && PKCIsFocused()) {
+        PKCLog(@"suppressed PKC impactOccurred");
+        return;
+    }
     if (origImpactOccurred) ((void (*)(id, SEL))origImpactOccurred)(self, _cmd);
 }
 
 static void PKCHookedImpactWithIntensity(id self, SEL _cmd, double intensity) {
-    if (PKCIsFocused()) { PKCLog(@"suppressed impactOccurredWithIntensity: %.2f", intensity); return; }
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (PKCAddressInPKCImage(caller) && PKCIsFocused()) {
+        PKCLog(@"suppressed PKC impactOccurredWithIntensity: %.2f", intensity);
+        return;
+    }
     if (origImpactWithIntensity) ((void (*)(id, SEL, double))origImpactWithIntensity)(self, _cmd, intensity);
 }
 
 static void PKCHookedNotificationOccurred(id self, SEL _cmd, NSInteger type) {
-    if (PKCIsFocused()) { PKCLog(@"suppressed notificationOccurred: %ld", (long)type); return; }
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (PKCAddressInPKCImage(caller) && PKCIsFocused()) {
+        PKCLog(@"suppressed PKC notificationOccurred: %ld", (long)type);
+        return;
+    }
     if (origNotificationOccurred) ((void (*)(id, SEL, NSInteger))origNotificationOccurred)(self, _cmd, type);
+}
+
+// PKC 的第二条声音链路：AVAudioPlayer + AVAudioSessionCategoryPlayback（不受静音键管）
+static void PKCHookedAVAudioPlayerPlay(id self, SEL _cmd) {
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (PKCAddressInPKCImage(caller) && PKCIsFocused()) {
+        PKCLog(@"suppressed PKC AVAudioPlayer.play");
+        return;
+    }
+    if (origAVAudioPlayerPlay) ((void (*)(id, SEL))origAVAudioPlayerPlay)(self, _cmd);
+}
+
+static void PKCHookAVAudioPlayer(void) {
+    if (origAVAudioPlayerPlay) return;
+    dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+    Class cls = NSClassFromString(@"AVAudioPlayer");
+    if (!cls) return;
+    SEL sel = sel_registerName("play");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP orig = method_getImplementation(m);
+    if (orig == (IMP)PKCHookedAVAudioPlayerPlay) return;
+    if (class_addMethod(cls, sel, (IMP)PKCHookedAVAudioPlayerPlay, method_getTypeEncoding(m))) {
+        origAVAudioPlayerPlay = orig;
+    } else {
+        origAVAudioPlayerPlay = method_setImplementation(m, (IMP)PKCHookedAVAudioPlayerPlay);
+    }
+    PKCLog(@"hooked AVAudioPlayer.play (PKC-origin only)");
 }
 
 // 在目标类自身加覆盖实现，避免 method_setImplementation 误改父类实现
@@ -302,18 +388,21 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
     // 公开 API：注册镜像加载回调，并对已加载镜像立即回调一次
     _dyld_register_func_for_add_image(PKCDyldImageCallback);
     PKCHookFeedbackGenerators();
+    PKCHookAVAudioPlayer();
     PKCScanAllImages();
     PKCLog(@"init done, slots patched = %d", patchedSlotCount);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
+        PKCHookAVAudioPlayer();
         PKCScanAllImages();
         PKCLog(@"delayed 2s rescan, slots patched = %d", patchedSlotCount);
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
+        PKCHookAVAudioPlayer();
         PKCScanAllImages();
         PKCLog(@"delayed 8s rescan, slots patched = %d", patchedSlotCount);
     });
