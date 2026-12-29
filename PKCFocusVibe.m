@@ -1,13 +1,19 @@
-// PKCFocusVibe.m (v10)
-// v9 实测修正（2026-12-29 21:39 设备 syslog）：
-//   UNNotificationRequest 不存在 initWithIdentifier:content:trigger:（v9 日志 selector not found），
-//   系统通知 hasSound 仍为 0。v10 改为 hook：
-//     1. +[UNNotificationRequest requestWithIdentifier:content:trigger:]（构造入口）
-//     2. -[UNUserNotificationCenter addNotificationRequest:withCompletionHandler:]（投递兜底）
-//   只对 sound 为空的通知补 UNNotificationSound.defaultSound，不动原生微信自带声音的通知。
-// v9 其余逻辑保留：
-//   PKCWeChatTools 镜像精确匹配并排除自身；只 patch 其 _dlsym 与 _AudioServices*；
-//   定时器重扫防 dyld lazy bind 还原；4095 震动与 Taptic 仅按专注模式抑制；不碰音频会话。
+// PKCFocusVibe.m (v11)
+// v10 实测结论（2026-12-29 21:54 设备 syslog）：
+//   1. v10 的 UNNotificationRequest/addNotificationRequest hook 已生效：9 条 PKC 通知全部
+//      hasSound:1；专注(Do Not Disturb)锁屏时 SpringBoard 判定 suppressed: do not disturb:1
+//      且不播 SSID 4096；侧边键静音时 SSID 4096 Audio=0。系统通知音链路行为正确。
+//   2. 用户仍然"任何情况都有提示音"的真正来源：PKC 每次收到消息都用 AVAudioPlayer
+//      (AudioCategory=MediaPlayback) 自播通知音（12 次，含专注锁屏 21:54:54/56）。
+//      该路径完全不受侧边键静音与专注模式约束。
+//      PKC 调用链：playAudio:title:body: -> playAudioForResource: -> playAudioForPath:
+//      -> AVAudioPlayer play；另有 playBlankAudio 负责后台保活（不能拦）。
+// v11 方案：
+//   - hook -[RHHksrbwudqmimconvegyqj playAudioForPath:] 打线程局部标记；
+//   - hook -[AVAudioPlayer play]：仅当调用来自 playAudioForPath:（标记或调用者地址落在
+//     该方法内）时吞掉播放并返回 YES；playBlankAudio / playMP3AtPath:（语音等）不受影响；
+//   - 保留 v10 的系统通知补 defaultSound，使通知音严格跟随侧边键与专注模式；
+//   - 保留 4095 震动/Taptic 的专注抑制与镜像精确匹配。
 //
 // 目标链路（与 v7 震动行为一致，只修正通知音）：
 //   - 抑制 PKC 全部自播通知音（SSID != 4095），彻底断掉不受专注/后台约束的自定义音。
@@ -44,6 +50,12 @@ static IMP origImpactOccurred = NULL;
 static IMP origImpactWithIntensity = NULL;
 static IMP origNotificationOccurred = NULL;
 
+// v11: PKC 自播通知音（AVAudioPlayer）
+static IMP origAVAudioPlayerPlay = NULL;
+static IMP origPlayAudioForPath = NULL;
+static int suppressedPlayerSoundCount = 0;
+static __thread int PKCNotifAudioDepth = 0;
+
 static pthread_mutex_t PKCLogLock = PTHREAD_MUTEX_INITIALIZER;
 static int patchedSlotCount = 0;
 static int dlsymSlotCount = 0;
@@ -53,7 +65,9 @@ static int hookedNotificationRequestCount = 0;
 
 static void PKCHookFeedbackGenerators(void);
 static void PKCHookNotificationRequest(void);
+static void PKCHookPKCNotificationAudio(void);
 static void PKCLogDiagnostics(const char *stage);
+static IMP PKCSwizzleInstanceMethod(Class cls, SEL sel, IMP replacement);
 
 static void PKCLog(NSString *fmt, ...) {
     va_list args;
@@ -331,6 +345,53 @@ static void PKCHookNotificationRequest(void) {
     }
 }
 
+#pragma mark - Hook: PKC 自播通知音（只拦 playAudioForPath: 内的 AVAudioPlayer play）
+
+static BOOL PKCHookedAVAudioPlayerPlay(id self, SEL _cmd) {
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    BOOL fromNotifPath = (PKCNotifAudioDepth > 0);
+    if (!fromNotifPath && origPlayAudioForPath) {
+        uintptr_t start = (uintptr_t)origPlayAudioForPath;
+        // playAudioForPath: 在 PKC 0.9-6 中大小 0x2c0 左右；用 0x300 覆盖其全部代码
+        if (caller >= start && caller < start + 0x300) fromNotifPath = YES;
+    }
+    if (fromNotifPath) {
+        suppressedPlayerSoundCount++;
+        PKCLog(@"suppressed PKC notification AVAudioPlayer.play");
+        return YES;  // 伪装播放成功，避免 PKC 走其它 fallback
+    }
+    if (origAVAudioPlayerPlay) return ((BOOL (*)(id, SEL))origAVAudioPlayerPlay)(self, _cmd);
+    return NO;
+}
+
+static void PKCHookedPlayAudioForPath(id self, SEL _cmd, id path) {
+    PKCNotifAudioDepth++;
+    if (origPlayAudioForPath) ((void (*)(id, SEL, id))origPlayAudioForPath)(self, _cmd, path);
+    PKCNotifAudioDepth--;
+}
+
+static void PKCHookPKCNotificationAudio(void) {
+    if (!origAVAudioPlayerPlay) {
+        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+        Class playerCls = NSClassFromString(@"AVAudioPlayer");
+        if (playerCls) {
+            origAVAudioPlayerPlay = PKCSwizzleInstanceMethod(playerCls, sel_registerName("play"),
+                                                             (IMP)PKCHookedAVAudioPlayerPlay);
+            if (origAVAudioPlayerPlay) PKCLog(@"hooked -[AVAudioPlayer play]");
+        }
+    }
+    if (!origPlayAudioForPath) {
+        Class notifCls = NSClassFromString(@"RHHksrbwudqmimconvegyqj");
+        if (notifCls) {
+            SEL sel = sel_registerName("playAudioForPath:");
+            if (class_getInstanceMethod(notifCls, sel)) {
+                origPlayAudioForPath = PKCSwizzleInstanceMethod(notifCls, sel, (IMP)PKCHookedPlayAudioForPath);
+                if (origPlayAudioForPath) PKCLog(@"hooked -[RHHksrbwudqmimconvegyqj playAudioForPath:]");
+            }
+        }
+    }
+}
+
 #pragma mark - dyld stub patch (全镜像重绑 _dlsym + PKC 的 _AudioServices*)
 
 static void PKCReplaceSlotIfMatch(uintptr_t *slot, const struct nlist_64 *symtab,
@@ -444,6 +505,7 @@ static void PKCDyldImageCallback(const struct mach_header *mh, intptr_t slide) {
     }
     PKCHookFeedbackGenerators();
     PKCHookNotificationRequest();
+    PKCHookPKCNotificationAudio();
 }
 
 #pragma mark - Hook: Taptic Engine (震动跟专注模式同步)
@@ -542,9 +604,10 @@ static void PKCLogDiagnostics(const char *stage) {
             state = (NSInteger)((NSInteger (*)(id, SEL))objc_msgSend)(app, @selector(applicationState));
         }
     }
-    PKCLog(@"diag %s: appState=%ld focused=%d slots=%d dlsymSlots=%d notifHook=%d sounds=%d suppressed=%d",
+    PKCLog(@"diag %s: appState=%ld focused=%d slots=%d dlsymSlots=%d notifHook=%d sounds=%d suppressed=%d av=%d",
            stage, (long)state, (int)PKCIsFocused(), patchedSlotCount, dlsymSlotCount,
-           hookedNotificationRequestCount, attachedSoundCount, suppressedCustomSoundCount);
+           hookedNotificationRequestCount, attachedSoundCount, suppressedCustomSoundCount,
+           suppressedPlayerSoundCount);
 }
 
 __attribute__((constructor)) static void PKCTweakInit(void) {
@@ -553,7 +616,7 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
     origPlaySound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSound");
     origPlayAlertSound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlayAlertSound");
     origPlaySoundWithCompletion = (PKCPlaySoundCompletionFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSoundWithCompletion");
-    PKCLog(@"init v9: dlsym=%p Sound=%p Alert=%p WithCompletion=%p",
+    PKCLog(@"init v11: dlsym=%p Sound=%p Alert=%p WithCompletion=%p",
            (void *)origDlsym, (void *)origPlaySound,
            (void *)origPlayAlertSound, (void *)origPlaySoundWithCompletion);
 
@@ -561,15 +624,18 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
     _dyld_register_func_for_add_image(PKCDyldImageCallback);
     PKCHookFeedbackGenerators();
     PKCHookNotificationRequest();
+    PKCHookPKCNotificationAudio();
     PKCScanAllImages();
-    PKCLog(@"init done, slots=%d dlsymSlots=%d notifHook=%d",
-           patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount);
+    PKCLog(@"init done, slots=%d dlsymSlots=%d notifHook=%d avHook=%d",
+           patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount,
+           (origAVAudioPlayerPlay != NULL) + (origPlayAudioForPath != NULL));
     PKCLogDiagnostics("init");
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
         PKCHookNotificationRequest();
+        PKCHookPKCNotificationAudio();
         PKCScanAllImages();
         PKCLog(@"delayed 2s rescan, slots=%d dlsymSlots=%d notifHook=%d",
                patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount);
@@ -579,6 +645,7 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
         PKCHookNotificationRequest();
+        PKCHookPKCNotificationAudio();
         PKCScanAllImages();
         PKCLog(@"delayed 8s rescan, slots=%d dlsymSlots=%d notifHook=%d",
                patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount);
@@ -593,11 +660,12 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
         tick++;
         int beforeDlsym = dlsymSlotCount, beforeSlots = patchedSlotCount;
         PKCHookNotificationRequest();
+        PKCHookPKCNotificationAudio();
         PKCScanAllImages();
         if (dlsymSlotCount != beforeDlsym || patchedSlotCount != beforeSlots || tick <= 3 || (tick % 10 == 0)) {
-            PKCLog(@"timer rescan #%d: slots=%d dlsymSlots=%d notifHook=%d sounds=%d suppressed=%d",
+            PKCLog(@"timer rescan #%d: slots=%d dlsymSlots=%d notifHook=%d sounds=%d suppressed=%d av=%d",
                    tick, patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount,
-                   attachedSoundCount, suppressedCustomSoundCount);
+                   attachedSoundCount, suppressedCustomSoundCount, suppressedPlayerSoundCount);
         }
         if (tick >= 30) {
             dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
