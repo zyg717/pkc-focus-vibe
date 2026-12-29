@@ -1,14 +1,13 @@
-// PKCFocusVibe.m (v9)
-// 修复 v8 三个实证失效点（2026-12-29 16:00~16:09 syslog）：
-//   1. v8 的 PKCAddressInPKCImage 匹配 "PKC"，把自身 libPKCFocusVibe_v8.dylib 也当成 PKC
-//      镜像并缓存其 __TEXT，导致 dlsym / UNNotificationRequest 的 caller 校验全部漏判。
-//      v9 精确匹配 PKCWeChatTools 并显式排除自身，且遍历所有匹配镜像不缓存单个。
-//   2. v8 在 constructor 里直接查 NSClassFromString(@"UNNotificationRequest")，
-//      UserNotifications.framework 未加载 -> Nil -> hook 从未挂上（24 条通知 hasSound 全 0）。
-//      v9 先 dlopen UserNotifications.framework 再 hook，并在 2s/8s/定时重扫中复查。
-//   3. dyld lazy bind 会把 __la_symbol_ptr 里的 hook 还原，v8 只扫 0/2/8s 三次。
-//      v9 只 patch PKCWeChatTools 自身的 _dlsym 与 _AudioServices*（系统库在 shared cache，
-//      写只读页可能失败且没必要），并用定时器持续重扫以防还原。
+// PKCFocusVibe.m (v10)
+// v9 实测修正（2026-12-29 21:39 设备 syslog）：
+//   UNNotificationRequest 不存在 initWithIdentifier:content:trigger:（v9 日志 selector not found），
+//   系统通知 hasSound 仍为 0。v10 改为 hook：
+//     1. +[UNNotificationRequest requestWithIdentifier:content:trigger:]（构造入口）
+//     2. -[UNUserNotificationCenter addNotificationRequest:withCompletionHandler:]（投递兜底）
+//   只对 sound 为空的通知补 UNNotificationSound.defaultSound，不动原生微信自带声音的通知。
+// v9 其余逻辑保留：
+//   PKCWeChatTools 镜像精确匹配并排除自身；只 patch 其 _dlsym 与 _AudioServices*；
+//   定时器重扫防 dyld lazy bind 还原；4095 震动与 Taptic 仅按专注模式抑制；不碰音频会话。
 //
 // 目标链路（与 v7 震动行为一致，只修正通知音）：
 //   - 抑制 PKC 全部自播通知音（SSID != 4095），彻底断掉不受专注/后台约束的自定义音。
@@ -44,7 +43,6 @@ static PKCDlsymFn origDlsym = NULL;
 static IMP origImpactOccurred = NULL;
 static IMP origImpactWithIntensity = NULL;
 static IMP origNotificationOccurred = NULL;
-static IMP origNotificationRequestInit = NULL;
 
 static pthread_mutex_t PKCLogLock = PTHREAD_MUTEX_INITIALIZER;
 static int patchedSlotCount = 0;
@@ -217,51 +215,119 @@ static void *PKCHookedDlsym(void *handle, const char *symbol) {
     return result;
 }
 
-#pragma mark - Hook: UNNotificationRequest (给 PKC 本地通知补系统默认提示音)
+#pragma mark - Hook: UNNotificationCenter / UNNotificationRequest（给 PKC 本地通知补系统默认提示音）
 
-static id PKCHookedUNNotificationRequestInit(id self, SEL _cmd, id identifier, id content, id trigger) {
-    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
-    BOOL fromPKC = PKCAddressInPKCImage(caller);
-    if (fromPKC && content && [content respondsToSelector:@selector(setSound:)]) {
+// v9 实测：UNNotificationRequest 没有公开的 initWithIdentifier:content:trigger:（selector not found），
+// 系统通知 24 条全 hasSound:0。v10 改 hook 两个真实入口：
+//   1. +[UNNotificationRequest requestWithIdentifier:content:trigger:]（类方法，PKC 构造通知必走）
+//   2. -[UNUserNotificationCenter addNotificationRequest:withCompletionHandler:]（投递兜底）
+// 只对 sound 为空的 content 补 UNNotificationSound.defaultSound，不动原生微信自带 sound 的通知。
+
+static id PKCPatchNotificationRequest(id request) {
+    if (!request) return nil;
+    id content = nil;
+    @try { content = [request valueForKey:@"content"]; } @catch (NSException *e) {}
+    if (!content) return nil;
+    id existing = nil;
+    @try { existing = [content valueForKey:@"sound"]; } @catch (NSException *e) {}
+    if (existing) return nil;  // 原生已有声音，不动
+
+    Class soundCls = NSClassFromString(@"UNNotificationSound");
+    id defSound = soundCls ? ((id (*)(id, SEL))objc_msgSend)((id)soundCls, sel_registerName("defaultSound")) : nil;
+    if (!defSound) { PKCLog(@"UNNotificationSound.defaultSound unavailable"); return nil; }
+
+    id mcontent = [content mutableCopy];
+    if (!mcontent || ![mcontent respondsToSelector:@selector(setSound:)]) return nil;
+    ((void (*)(id, SEL, id))objc_msgSend)(mcontent, @selector(setSound:), defSound);
+
+    id identifier = nil, trigger = nil;
+    @try { identifier = [request valueForKey:@"identifier"]; } @catch (NSException *e) {}
+    @try { trigger = [request valueForKey:@"trigger"]; } @catch (NSException *e) {}
+
+    Class reqCls = NSClassFromString(@"UNNotificationRequest");
+    SEL reqSel = sel_registerName("requestWithIdentifier:content:trigger:");
+    if (!reqCls || ![reqCls respondsToSelector:reqSel]) return nil;
+    id newReq = ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)reqCls, reqSel, identifier, mcontent, trigger);
+    if (newReq) {
+        attachedSoundCount++;
+        PKCLog(@"attached UNNotificationSound.defaultSound to request %@", identifier);
+    }
+    return newReq;
+}
+
+typedef id (*PKCReqWithIdFn)(id, SEL, id, id, id);
+static PKCReqWithIdFn origRequestWithIdentifier = NULL;
+
+static id PKCHookedRequestWithIdentifier(id self, SEL _cmd, id identifier, id content, id trigger) {
+    if (content) {
         id existing = nil;
         @try { existing = [content valueForKey:@"sound"]; } @catch (NSException *e) {}
         if (!existing) {
             Class soundCls = NSClassFromString(@"UNNotificationSound");
-            id defSound = soundCls ? [soundCls performSelector:@selector(defaultSound)] : nil;
+            id defSound = soundCls ? ((id (*)(id, SEL))objc_msgSend)((id)soundCls, sel_registerName("defaultSound")) : nil;
             if (defSound) {
-                ((void (*)(id, SEL, id))objc_msgSend)(content, @selector(setSound:), defSound);
-                attachedSoundCount++;
-                PKCLog(@"attached UNNotificationSound.defaultSound to PKC notification %@", identifier);
-            } else {
-                PKCLog(@"UNNotificationSound.defaultSound unavailable");
+                id mcontent = [content mutableCopy];
+                if (mcontent && [mcontent respondsToSelector:@selector(setSound:)]) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(mcontent, @selector(setSound:), defSound);
+                    content = mcontent;
+                    attachedSoundCount++;
+                    PKCLog(@"attached UNNotificationSound.defaultSound to request %@ (factory)", identifier);
+                }
             }
         }
     }
-    if (origNotificationRequestInit) {
-        return ((id (*)(id, SEL, id, id, id))origNotificationRequestInit)(self, _cmd, identifier, content, trigger);
+    if (origRequestWithIdentifier) {
+        return origRequestWithIdentifier(self, _cmd, identifier, content, trigger);
     }
     return nil;
 }
 
+typedef void (*PKCAddNotifFn)(id, SEL, id, id);
+static PKCAddNotifFn origAddNotificationRequest = NULL;
+
+static void PKCHookedAddNotificationRequest(id self, SEL _cmd, id request, id completion) {
+    id patched = PKCPatchNotificationRequest(request);
+    if (patched) request = patched;
+    if (origAddNotificationRequest) origAddNotificationRequest(self, _cmd, request, completion);
+}
+
 static void PKCHookNotificationRequest(void) {
-    if (origNotificationRequestInit) return;
+    static BOOL loggedUnavailable = NO;
+    if (hookedNotificationRequestCount > 0) return;
     // v8 致命点：constructor 时 UserNotifications.framework 未加载，NSClassFromString 返回 Nil
     dlopen("/System/Library/Frameworks/UserNotifications.framework/UserNotifications", RTLD_NOW);
-    Class cls = NSClassFromString(@"UNNotificationRequest");
-    if (!cls) { PKCLog(@"UNNotificationRequest class not available yet"); return; }
-    SEL sel = sel_registerName("initWithIdentifier:content:trigger:");
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { PKCLog(@"UNNotificationRequest selector not found"); return; }
-    IMP orig = method_getImplementation(m);
-    if (orig == (IMP)PKCHookedUNNotificationRequestInit) return;
-    if (class_addMethod(cls, sel, (IMP)PKCHookedUNNotificationRequestInit, method_getTypeEncoding(m))) {
-        origNotificationRequestInit = orig;
-    } else {
-        origNotificationRequestInit = method_setImplementation(m, (IMP)PKCHookedUNNotificationRequestInit);
+
+    Class reqCls = NSClassFromString(@"UNNotificationRequest");
+    if (reqCls && !origRequestWithIdentifier) {
+        SEL factorySel = sel_registerName("requestWithIdentifier:content:trigger:");
+        Method fm = class_getClassMethod(reqCls, factorySel);
+        if (fm) {
+            origRequestWithIdentifier = (PKCReqWithIdFn)method_getImplementation(fm);
+            if (origRequestWithIdentifier != (PKCReqWithIdFn)PKCHookedRequestWithIdentifier) {
+                method_setImplementation(fm, (IMP)PKCHookedRequestWithIdentifier);
+                hookedNotificationRequestCount++;
+                PKCLog(@"hooked +[UNNotificationRequest requestWithIdentifier:content:trigger:]");
+            }
+        }
     }
-    if (origNotificationRequestInit) {
-        hookedNotificationRequestCount++;
-        PKCLog(@"hooked UNNotificationRequest.initWithIdentifier:content:trigger:");
+
+    Class centerCls = NSClassFromString(@"UNUserNotificationCenter");
+    if (centerCls && !origAddNotificationRequest) {
+        SEL addSel = sel_registerName("addNotificationRequest:withCompletionHandler:");
+        Method am = class_getInstanceMethod(centerCls, addSel);
+        if (am) {
+            origAddNotificationRequest = (PKCAddNotifFn)method_getImplementation(am);
+            if (origAddNotificationRequest != (PKCAddNotifFn)PKCHookedAddNotificationRequest) {
+                method_setImplementation(am, (IMP)PKCHookedAddNotificationRequest);
+                hookedNotificationRequestCount++;
+                PKCLog(@"hooked -[UNUserNotificationCenter addNotificationRequest:withCompletionHandler:]");
+            }
+        }
+    }
+
+    if (hookedNotificationRequestCount == 0 && !loggedUnavailable) {
+        loggedUnavailable = YES;
+        PKCLog(@"notification hooks unavailable yet (reqCls=%p centerCls=%p)", reqCls, centerCls);
     }
 }
 
