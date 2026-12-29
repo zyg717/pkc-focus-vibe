@@ -1,24 +1,19 @@
-// PKCFocusVibe.m (v8)
-// 最终方案：把通知音交回 iOS 系统通知通道，彻底摆脱 PKC 自播链路的前/后台差异。
+// PKCFocusVibe.m (v9)
+// 修复 v8 三个实证失效点（2026-12-29 16:00~16:09 syslog）：
+//   1. v8 的 PKCAddressInPKCImage 匹配 "PKC"，把自身 libPKCFocusVibe_v8.dylib 也当成 PKC
+//      镜像并缓存其 __TEXT，导致 dlsym / UNNotificationRequest 的 caller 校验全部漏判。
+//      v9 精确匹配 PKCWeChatTools 并显式排除自身，且遍历所有匹配镜像不缓存单个。
+//   2. v8 在 constructor 里直接查 NSClassFromString(@"UNNotificationRequest")，
+//      UserNotifications.framework 未加载 -> Nil -> hook 从未挂上（24 条通知 hasSound 全 0）。
+//      v9 先 dlopen UserNotifications.framework 再 hook，并在 2s/8s/定时重扫中复查。
+//   3. dyld lazy bind 会把 __la_symbol_ptr 里的 hook 还原，v8 只扫 0/2/8s 三次。
+//      v9 对所有镜像重绑 _dlsym 与 PKC 的 _AudioServices*，并用定时器持续重扫以防还原。
 //
-// 实证（2026-12-29 设备 syslog）：
-//   1. 侧边静音键跟随本来就是 iOS 原生行为：静音时 mediaserverd 把 ThirdPartySystemSound
-//      的 Audio 压成 0，响铃恢复 Audio=1；tweak 不需要碰静音判定。
-//   2. 通知音是 PKC 自播的 AudioServices 系统声音（SSID 4097+ 动态递增，ThirdPartySystemSound），
-//      通过 dlopen(AudioToolbox) + dlsym 绕过 dyld stub patch，所以 v4~v7 都拦不到。
-//   3. 后台锁屏收消息时 SpringBoard 记录 hasSound: 0 —— PKC 发出的 UNNotificationRequest
-//      没有设置 content.sound，系统不播声音；PKC 自播在后台又失效，于是后台永远无声。
-//   4. 震动双链路：AudioServicesPlaySystemSound(4095) + UIImpactFeedbackGenerator(Taptic)。
-//
-// v8 做法：
-//   A. Hook -[UNNotificationRequest initWithIdentifier:content:trigger:]，对 sound 为空的
-//      PKC 通知补 UNNotificationSound.defaultSound。之后通知音由 SpringBoard 统一播放：
-//      响铃有声 / 静音无声 / 免打扰无声 / 前台后台锁屏都有声，且完全不依赖 App 音频会话。
-//   B. Hook dlsym（重绑定 PKC 镜像的 _dlsym stub），PKC 动态取 AudioServices 播放函数时
-//      返回包装实现：ThirdPartySystemSound（通知音）一律抑制，避免与系统通知音双响及免打扰漏音；
-//      SSID=4095（系统震动）仍只按专注模式抑制，保持震动行为与 v7 一致。
-//   C. 保留 v7 的 dyld stub patch、Taptic 调用者校验、NSNumber 版 isFocused；
-//      不碰 AVAudioPlayer / playBlankAudio / AVAudioSession，后台保活与通话权限不受影响。
+// 目标链路（与 v7 震动行为一致，只修正通知音）：
+//   - 抑制 PKC 全部自播通知音（SSID != 4095），彻底断掉不受专注/后台约束的自定义音。
+//   - 给 PKC 本地通知补 UNNotificationSound.defaultSound，让 SpringBoard 统一播通知音：
+//     响铃有声 / 侧边键静音无声 / 专注锁屏无声 / 前台后台锁屏一致。
+//   - 4095 震动与 Taptic 仅按专注模式抑制，不动 AVAudioPlayer / AVAudioSession，保通话权限。
 // 零外部依赖：不硬链接 UIKit / Intents / AVFoundation / UserNotifications。
 
 #import <Foundation/Foundation.h>
@@ -55,6 +50,7 @@ static int patchedSlotCount = 0;
 static int dlsymSlotCount = 0;
 static int attachedSoundCount = 0;
 static int suppressedCustomSoundCount = 0;
+static int hookedNotificationRequestCount = 0;
 
 static void PKCHookFeedbackGenerators(void);
 static void PKCHookNotificationRequest(void);
@@ -86,45 +82,43 @@ static void PKCLog(NSString *fmt, ...) {
     pthread_mutex_unlock(&PKCLogLock);
 }
 
-// PKC 镜像 __TEXT 范围缓存：slide 在进程生命周期内不变；镜像变动时由 dyld 回调清零重算
-static uintptr_t pkcTextStart = 0;
-static uintptr_t pkcTextEnd = 0;
+#pragma mark - 精确镜像识别（排除 tweak 自身）
 
-static void PKCClearImageCache(void) {
-    pkcTextStart = 0;
-    pkcTextEnd = 0;
+static BOOL PKCIsSelfImage(const char *name) {
+    return name && strstr(name, "libPKCFocusVibe") != NULL;
 }
 
-// 判断地址是否位于 PKCWeChatTools 镜像的 __TEXT 段内（用于把 hook 影响面限制在 PKC 插件）
+static BOOL PKCIsTargetImage(const char *name) {
+    if (!name || PKCIsSelfImage(name)) return NO;
+    return strstr(name, "PKCWeChatTools") != NULL;
+}
+
+// 判断地址是否位于任一 PKCWeChatTools 镜像的 __TEXT 段内；不缓存单个镜像，避免自身抢占
 static BOOL PKCAddressInPKCImage(uintptr_t addr) {
-    if (pkcTextStart == 0) {
-        uint32_t count = _dyld_image_count();
-        for (uint32_t i = 0; i < count; i++) {
-            const char *name = _dyld_get_image_name(i);
-            if (!name) continue;
-            if (!strstr(name, "PKC") && !strstr(name, "WeChatTools")) continue;
-            const struct mach_header_64 *mh =
-                (const struct mach_header_64 *)_dyld_get_image_header(i);
-            if (!mh || mh->magic != MH_MAGIC_64) continue;
-            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
-            uintptr_t p = (uintptr_t)mh + sizeof(struct mach_header_64);
-            for (uint32_t j = 0; j < mh->ncmds; j++) {
-                const struct load_command *lc = (const struct load_command *)p;
-                if (lc->cmd == LC_SEGMENT_64) {
-                    const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-                    if (strcmp(seg->segname, "__TEXT") == 0) {
-                        pkcTextStart = (uintptr_t)(seg->vmaddr + slide);
-                        pkcTextEnd = pkcTextStart + (uintptr_t)seg->vmsize;
-                        break;
-                    }
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!PKCIsTargetImage(name)) continue;
+        const struct mach_header_64 *mh =
+            (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        uintptr_t p = (uintptr_t)mh + sizeof(struct mach_header_64);
+        for (uint32_t j = 0; j < mh->ncmds; j++) {
+            const struct load_command *lc = (const struct load_command *)p;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    uintptr_t start = (uintptr_t)(seg->vmaddr + slide);
+                    uintptr_t end = start + (uintptr_t)seg->vmsize;
+                    if (addr >= start && addr < end) return YES;
+                    break;
                 }
-                p += lc->cmdsize;
             }
-            if (pkcTextStart != 0) break;
+            p += lc->cmdsize;
         }
     }
-    if (pkcTextStart == 0) return NO;  // PKC 镜像尚未加载，此次不拦截
-    return (addr >= pkcTextStart && addr < pkcTextEnd);
+    return NO;
 }
 
 // 读取 iOS 专注模式状态（iOS 15+）。运行时 dlopen Intents，不硬链接。
@@ -135,7 +129,7 @@ static BOOL PKCIsFocused(void) {
         dlopen("/System/Library/Frameworks/Intents.framework/Intents", RTLD_LAZY);
         centerCls = NSClassFromString(@"INFocusStatusCenter");
     });
-    if (!centerCls) { PKCLog(@"INFocusStatusCenter class not found"); return NO; }
+    if (!centerCls) return NO;
 
     id center = [centerCls performSelector:@selector(defaultCenter)];
     if (!center) return NO;
@@ -250,11 +244,13 @@ static id PKCHookedUNNotificationRequestInit(id self, SEL _cmd, id identifier, i
 
 static void PKCHookNotificationRequest(void) {
     if (origNotificationRequestInit) return;
+    // v8 致命点：constructor 时 UserNotifications.framework 未加载，NSClassFromString 返回 Nil
+    dlopen("/System/Library/Frameworks/UserNotifications.framework/UserNotifications", RTLD_NOW);
     Class cls = NSClassFromString(@"UNNotificationRequest");
-    if (!cls) return;
+    if (!cls) { PKCLog(@"UNNotificationRequest class not available yet"); return; }
     SEL sel = sel_registerName("initWithIdentifier:content:trigger:");
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) return;
+    if (!m) { PKCLog(@"UNNotificationRequest selector not found"); return; }
     IMP orig = method_getImplementation(m);
     if (orig == (IMP)PKCHookedUNNotificationRequestInit) return;
     if (class_addMethod(cls, sel, (IMP)PKCHookedUNNotificationRequestInit, method_getTypeEncoding(m))) {
@@ -262,40 +258,53 @@ static void PKCHookNotificationRequest(void) {
     } else {
         origNotificationRequestInit = method_setImplementation(m, (IMP)PKCHookedUNNotificationRequestInit);
     }
-    if (origNotificationRequestInit) PKCLog(@"hooked UNNotificationRequest.initWithIdentifier:content:trigger:");
+    if (origNotificationRequestInit) {
+        hookedNotificationRequestCount++;
+        PKCLog(@"hooked UNNotificationRequest.initWithIdentifier:content:trigger:");
+    }
 }
 
-#pragma mark - dyld stub patch (含 _dlsym 重绑定)
+#pragma mark - dyld stub patch (全镜像重绑 _dlsym + PKC 的 _AudioServices*)
 
 static void PKCReplaceSlotIfMatch(uintptr_t *slot, const struct nlist_64 *symtab,
                                   const char *strtab, const uint32_t *indirectSymtab,
                                   uint32_t indirectStart, uint32_t slotIndex,
-                                  const char *imageName) {
+                                  const char *imageName, BOOL isTargetImage) {
     uint32_t nsym = indirectSymtab[indirectStart + slotIndex];
     if (nsym == INDIRECT_SYMBOL_LOCAL || nsym == INDIRECT_SYMBOL_ABS) return;
     if (nsym > 0x00FFFFFF) return;
     const char *name = strtab + symtab[nsym].n_un.n_strx;
     uintptr_t replacement = 0;
     BOOL isDlsym = NO;
-    if (strcmp(name, "_AudioServicesPlaySystemSound") == 0) replacement = (uintptr_t)&PKCHookedPlaySound;
-    else if (strcmp(name, "_AudioServicesPlayAlertSound") == 0) replacement = (uintptr_t)&PKCHookedPlayAlertSound;
-    else if (strcmp(name, "_AudioServicesPlaySystemSoundWithCompletion") == 0) replacement = (uintptr_t)&PKCHookedPlaySoundWithCompletion;
-    else if (strcmp(name, "_dlsym") == 0) { replacement = (uintptr_t)&PKCHookedDlsym; isDlsym = YES; }
-    else return;
+    if (strcmp(name, "_dlsym") == 0) { replacement = (uintptr_t)&PKCHookedDlsym; isDlsym = YES; }
+    else if (isTargetImage) {
+        if (strcmp(name, "_AudioServicesPlaySystemSound") == 0) replacement = (uintptr_t)&PKCHookedPlaySound;
+        else if (strcmp(name, "_AudioServicesPlayAlertSound") == 0) replacement = (uintptr_t)&PKCHookedPlayAlertSound;
+        else if (strcmp(name, "_AudioServicesPlaySystemSoundWithCompletion") == 0) replacement = (uintptr_t)&PKCHookedPlaySoundWithCompletion;
+        else return;
+    } else return;
 
+    if (*slot == replacement) return;  // 已 patch，避免重复计数
     long pageSize = sysconf(_SC_PAGESIZE);
     uintptr_t pageStart = ((uintptr_t)slot) & ~((uintptr_t)pageSize - 1);
     if (mprotect((void *)pageStart, (size_t)pageSize, PROT_READ | PROT_WRITE) != 0) {
         PKCLog(@"mprotect failed at %p", (void *)pageStart);
         return;
     }
-    if (*slot == replacement) return;  // 已 patch，避免重复计数
     *slot = replacement;
     if (isDlsym) dlsymSlotCount++; else patchedSlotCount++;
-    PKCLog(@"patched %s in %s at %p", name, imageName, (void *)slot);
+    if (isDlsym) {
+        // 全镜像 _dlsym 很多，只记录来自 PKC 或前若干条，避免刷屏
+        if (isTargetImage || dlsymSlotCount <= 6) {
+            PKCLog(@"patched %s in %s at %p", name, imageName, (void *)slot);
+        }
+    } else {
+        PKCLog(@"patched %s in %s at %p", name, imageName, (void *)slot);
+    }
 }
 
-static void PKCPatchImage(const struct mach_header_64 *header, intptr_t slide, const char *imageName) {
+static void PKCPatchImage(const struct mach_header_64 *header, intptr_t slide,
+                          const char *imageName, BOOL isTargetImage) {
     if (!header || header->magic != MH_MAGIC_64) return;
     const struct symtab_command *symtabCmd = NULL;
     const struct dysymtab_command *dysymtabCmd = NULL;
@@ -332,7 +341,7 @@ static void PKCPatchImage(const struct mach_header_64 *header, intptr_t slide, c
                     uint32_t n = (uint32_t)(s->size / sizeof(uintptr_t));
                     for (uint32_t m = 0; m < n; m++) {
                         PKCReplaceSlotIfMatch(&slots[m], symtab, strtab, indirectSymtab,
-                                              s->reserved1, m, imageName);
+                                              s->reserved1, m, imageName, isTargetImage);
                     }
                 }
             }
@@ -341,26 +350,26 @@ static void PKCPatchImage(const struct mach_header_64 *header, intptr_t slide, c
     }
 }
 
+// v8 只扫 PKC 镜像；v9 扫全部镜像的 _dlsym（PKC 调 dlsym 可能经任意镜像的 stub）
 static void PKCScanAllImages(void) {
     static int loggedImages = 0;
     uint32_t imageCount = _dyld_image_count();
     for (uint32_t i = 0; i < imageCount; i++) {
         const char *imageName = _dyld_get_image_name(i);
-        if (!imageName) continue;
-        if (strstr(imageName, "PKC") || strstr(imageName, "WeChatTools")) {
-            if (loggedImages < 4) { PKCLog(@"found image: %s", imageName); loggedImages++; }
-            PKCPatchImage((const struct mach_header_64 *)_dyld_get_image_header(i),
-                          _dyld_get_image_vmaddr_slide(i), imageName);
-        }
+        if (!imageName || PKCIsSelfImage(imageName)) continue;
+        BOOL isTarget = PKCIsTargetImage(imageName);
+        if (isTarget && loggedImages < 4) { PKCLog(@"found image: %s", imageName); loggedImages++; }
+        // 非 PKC 镜像只关注 _dlsym，跳过无 _dlsym 导入的镜像以省开销
+        PKCPatchImage((const struct mach_header_64 *)_dyld_get_image_header(i),
+                      _dyld_get_image_vmaddr_slide(i), imageName, isTarget);
     }
 }
 
 static void PKCDyldImageCallback(const struct mach_header *mh, intptr_t slide) {
     (void)mh; (void)slide;
-    PKCClearImageCache();
-    PKCScanAllImages();
     PKCHookFeedbackGenerators();
     PKCHookNotificationRequest();
+    PKCScanAllImages();
 }
 
 #pragma mark - Hook: Taptic Engine (震动跟专注模式同步)
@@ -459,9 +468,9 @@ static void PKCLogDiagnostics(const char *stage) {
             state = (NSInteger)((NSInteger (*)(id, SEL))objc_msgSend)(app, @selector(applicationState));
         }
     }
-    PKCLog(@"diag %s: appState=%ld focused=%d slots=%d dlsymSlots=%d sounds=%d suppressed=%d",
+    PKCLog(@"diag %s: appState=%ld focused=%d slots=%d dlsymSlots=%d notifHook=%d sounds=%d suppressed=%d",
            stage, (long)state, (int)PKCIsFocused(), patchedSlotCount, dlsymSlotCount,
-           attachedSoundCount, suppressedCustomSoundCount);
+           hookedNotificationRequestCount, attachedSoundCount, suppressedCustomSoundCount);
 }
 
 __attribute__((constructor)) static void PKCTweakInit(void) {
@@ -470,7 +479,7 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
     origPlaySound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSound");
     origPlayAlertSound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlayAlertSound");
     origPlaySoundWithCompletion = (PKCPlaySoundCompletionFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSoundWithCompletion");
-    PKCLog(@"init v8: dlsym=%p Sound=%p Alert=%p WithCompletion=%p",
+    PKCLog(@"init v9: dlsym=%p Sound=%p Alert=%p WithCompletion=%p",
            (void *)origDlsym, (void *)origPlaySound,
            (void *)origPlayAlertSound, (void *)origPlaySoundWithCompletion);
 
@@ -479,7 +488,8 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
     PKCHookFeedbackGenerators();
     PKCHookNotificationRequest();
     PKCScanAllImages();
-    PKCLog(@"init done, slots=%d dlsymSlots=%d", patchedSlotCount, dlsymSlotCount);
+    PKCLog(@"init done, slots=%d dlsymSlots=%d notifHook=%d",
+           patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount);
     PKCLogDiagnostics("init");
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
@@ -487,7 +497,8 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
         PKCHookFeedbackGenerators();
         PKCHookNotificationRequest();
         PKCScanAllImages();
-        PKCLog(@"delayed 2s rescan, slots=%d dlsymSlots=%d", patchedSlotCount, dlsymSlotCount);
+        PKCLog(@"delayed 2s rescan, slots=%d dlsymSlots=%d notifHook=%d",
+               patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount);
         PKCLogDiagnostics("2s");
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
@@ -495,7 +506,29 @@ __attribute__((constructor)) static void PKCTweakInit(void) {
         PKCHookFeedbackGenerators();
         PKCHookNotificationRequest();
         PKCScanAllImages();
-        PKCLog(@"delayed 8s rescan, slots=%d dlsymSlots=%d", patchedSlotCount, dlsymSlotCount);
+        PKCLog(@"delayed 8s rescan, slots=%d dlsymSlots=%d notifHook=%d",
+               patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount);
         PKCLogDiagnostics("8s");
     });
+    // 防 dyld lazy bind 后续还原 GOT：首分钟每 2s 重扫，之后每 15s 重扫
+    __block int tick = 0;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                              (uint64_t)(2 * NSEC_PER_SEC), (uint64_t)(1 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(timer, ^{
+        tick++;
+        int beforeDlsym = dlsymSlotCount, beforeSlots = patchedSlotCount;
+        PKCHookNotificationRequest();
+        PKCScanAllImages();
+        if (dlsymSlotCount != beforeDlsym || patchedSlotCount != beforeSlots || tick <= 3 || (tick % 10 == 0)) {
+            PKCLog(@"timer rescan #%d: slots=%d dlsymSlots=%d notifHook=%d sounds=%d suppressed=%d",
+                   tick, patchedSlotCount, dlsymSlotCount, hookedNotificationRequestCount,
+                   attachedSoundCount, suppressedCustomSoundCount);
+        }
+        if (tick >= 30) {
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+                                      (uint64_t)(15 * NSEC_PER_SEC), (uint64_t)(1 * NSEC_PER_SEC));
+        }
+    });
+    dispatch_resume(timer);
 }
