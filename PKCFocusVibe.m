@@ -7,7 +7,8 @@
 //      UserNotifications.framework 未加载 -> Nil -> hook 从未挂上（24 条通知 hasSound 全 0）。
 //      v9 先 dlopen UserNotifications.framework 再 hook，并在 2s/8s/定时重扫中复查。
 //   3. dyld lazy bind 会把 __la_symbol_ptr 里的 hook 还原，v8 只扫 0/2/8s 三次。
-//      v9 对所有镜像重绑 _dlsym 与 PKC 的 _AudioServices*，并用定时器持续重扫以防还原。
+//      v9 只 patch PKCWeChatTools 自身的 _dlsym 与 _AudioServices*（系统库在 shared cache，
+//      写只读页可能失败且没必要），并用定时器持续重扫以防还原。
 //
 // 目标链路（与 v7 震动行为一致，只修正通知音）：
 //   - 抑制 PKC 全部自播通知音（SSID != 4095），彻底断掉不受专注/后台约束的自定义音。
@@ -350,26 +351,33 @@ static void PKCPatchImage(const struct mach_header_64 *header, intptr_t slide,
     }
 }
 
-// v8 只扫 PKC 镜像；v9 扫全部镜像的 _dlsym（PKC 调 dlsym 可能经任意镜像的 stub）
+// 只 patch PKC 镜像自身的槽位：它调 dlsym / AudioServices 必然经过自己的 stub；
+// 系统库位于 dyld shared cache，mprotect 写只读页可能失败且无必要。
 static void PKCScanAllImages(void) {
     static int loggedImages = 0;
     uint32_t imageCount = _dyld_image_count();
     for (uint32_t i = 0; i < imageCount; i++) {
         const char *imageName = _dyld_get_image_name(i);
-        if (!imageName || PKCIsSelfImage(imageName)) continue;
-        BOOL isTarget = PKCIsTargetImage(imageName);
-        if (isTarget && loggedImages < 4) { PKCLog(@"found image: %s", imageName); loggedImages++; }
-        // 非 PKC 镜像只关注 _dlsym，跳过无 _dlsym 导入的镜像以省开销
+        if (!PKCIsTargetImage(imageName)) continue;
+        if (loggedImages < 4) { PKCLog(@"found image: %s", imageName); loggedImages++; }
         PKCPatchImage((const struct mach_header_64 *)_dyld_get_image_header(i),
-                      _dyld_get_image_vmaddr_slide(i), imageName, isTarget);
+                      _dyld_get_image_vmaddr_slide(i), imageName, YES);
     }
 }
 
 static void PKCDyldImageCallback(const struct mach_header *mh, intptr_t slide) {
-    (void)mh; (void)slide;
+    (void)slide;
+    // 只检查当前新加载的镜像，避免对每个镜像回调都全量扫描（O(n^2)）
+    uint32_t imageCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imageCount; i++) {
+        if (_dyld_get_image_header(i) != mh) continue;
+        const char *name = _dyld_get_image_name(i);
+        if (!PKCIsTargetImage(name)) break;
+        PKCPatchImage((const struct mach_header_64 *)mh, slide, name, YES);
+        break;
+    }
     PKCHookFeedbackGenerators();
     PKCHookNotificationRequest();
-    PKCScanAllImages();
 }
 
 #pragma mark - Hook: Taptic Engine (震动跟专注模式同步)
