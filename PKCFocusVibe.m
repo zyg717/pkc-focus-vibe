@@ -1,24 +1,25 @@
-// PKCFocusVibe.m (v7)
-// 诊断收敛版：先恢复 PKC 原生后台通知音链路，再定位静音跟随问题。
+// PKCFocusVibe.m (v8)
+// 最终方案：把通知音交回 iOS 系统通知通道，彻底摆脱 PKC 自播链路的前/后台差异。
 //
-// 用户实测：v6 下「铃声」状态后台/锁屏收消息无通知音，但停留在微信（前台）时
-// 有通知铃音。PKC 二进制里同时存在：
-//   applicationState / beginBackgroundTaskWithExpirationHandler: / endBackgroundTask:
-//   setCategory:withOptions:error: / setActive:error: / playBlankAudio / isSilentMode
-// 说明后台收消息走「起后台任务 -> 激活 AVAudioSession -> 播空白音频保活 -> 播通知音」，
-// 前台时 App 本就活跃，直接 AVAudioPlayer 播放，所以有声。
+// 实证（2026-12-29 设备 syslog）：
+//   1. 侧边静音键跟随本来就是 iOS 原生行为：静音时 mediaserverd 把 ThirdPartySystemSound
+//      的 Audio 压成 0，响铃恢复 Audio=1；tweak 不需要碰静音判定。
+//   2. 通知音是 PKC 自播的 AudioServices 系统声音（SSID 4097+ 动态递增，ThirdPartySystemSound），
+//      通过 dlopen(AudioToolbox) + dlsym 绕过 dyld stub patch，所以 v4~v7 都拦不到。
+//   3. 后台锁屏收消息时 SpringBoard 记录 hasSound: 0 —— PKC 发出的 UNNotificationRequest
+//      没有设置 content.sound，系统不播声音；PKC 自播在后台又失效，于是后台永远无声。
+//   4. 震动双链路：AudioServicesPlaySystemSound(4095) + UIImpactFeedbackGenerator(Taptic)。
 //
-// 时间线证据：v3（无任何音频 hook）后台有通知音；v4（全局 AVAudioPlayer.play hook）
-// 起后台通知音失灵；v5/v6（hook PKC 镜像内 playAudio*/playBlankAudio）仍失灵。
-// 结论：任何对播放路径的 swizzle 都会干扰这条脆弱的后台音频链。
-//
-// v7 做法：完全移除 v5/v6 引入的 4 个 PKC 音频方法 swizzle（尤其 playBlankAudio，
-// 它在 v6 的专注模式下被抑制，会直接掐断后台保活），回到 v3 基线：
-//   - Taptic hook 带调用者地址校验（保住通话权限修复）
-//   - AudioServices slot patch 仅按专注模式抑制
-//   - isFocused 用 NSNumber * 接收再 boolValue
-// 新增应用状态 / 静音判定 / 专注判定诊断日志，用于下一轮定位。
-// 零外部依赖：不硬链接 UIKit / Intents / AVFoundation，运行时 NSClassFromString + dlsym。
+// v8 做法：
+//   A. Hook -[UNNotificationRequest initWithIdentifier:content:trigger:]，对 sound 为空的
+//      PKC 通知补 UNNotificationSound.defaultSound。之后通知音由 SpringBoard 统一播放：
+//      响铃有声 / 静音无声 / 免打扰无声 / 前台后台锁屏都有声，且完全不依赖 App 音频会话。
+//   B. Hook dlsym（重绑定 PKC 镜像的 _dlsym stub），PKC 动态取 AudioServices 播放函数时
+//      返回包装实现：ThirdPartySystemSound（通知音）一律抑制，避免与系统通知音双响及免打扰漏音；
+//      SSID=4095（系统震动）仍只按专注模式抑制，保持震动行为与 v7 一致。
+//   C. 保留 v7 的 dyld stub patch、Taptic 调用者校验、NSNumber 版 isFocused；
+//      不碰 AVAudioPlayer / playBlankAudio / AVAudioSession，后台保活与通话权限不受影响。
+// 零外部依赖：不硬链接 UIKit / Intents / AVFoundation / UserNotifications。
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -37,19 +38,26 @@
 
 typedef void (*PKCPlaySoundFn)(uint32_t);
 typedef void (*PKCPlaySoundCompletionFn)(uint32_t, id);
+typedef void *(*PKCDlsymFn)(void *, const char *);
 
 static PKCPlaySoundFn origPlaySound = NULL;
 static PKCPlaySoundFn origPlayAlertSound = NULL;
 static PKCPlaySoundCompletionFn origPlaySoundWithCompletion = NULL;
+static PKCDlsymFn origDlsym = NULL;
 
 static IMP origImpactOccurred = NULL;
 static IMP origImpactWithIntensity = NULL;
 static IMP origNotificationOccurred = NULL;
+static IMP origNotificationRequestInit = NULL;
 
 static pthread_mutex_t PKCLogLock = PTHREAD_MUTEX_INITIALIZER;
 static int patchedSlotCount = 0;
+static int dlsymSlotCount = 0;
+static int attachedSoundCount = 0;
+static int suppressedCustomSoundCount = 0;
 
 static void PKCHookFeedbackGenerators(void);
+static void PKCHookNotificationRequest(void);
 static void PKCLogDiagnostics(const char *stage);
 
 static void PKCLog(NSString *fmt, ...) {
@@ -136,8 +144,7 @@ static BOOL PKCIsFocused(void) {
     BOOL focused = NO;
     id rawValue = nil;
 
-    // 注意：INFocusStatus.isFocused 返回 NSNumber * (BOOL 包装对象)，不能当 BOOL 标量接收，
-    // 否则 arm64 上非空对象指针会被当成 YES，导致永远判定为专注模式。
+    // INFocusStatus.isFocused 返回 NSNumber *，不能当 BOOL 标量接收
     if (status && [status respondsToSelector:@selector(isFocused)]) {
         rawValue = ((id (*)(id, SEL))objc_msgSend)(status, @selector(isFocused));
     }
@@ -150,95 +157,115 @@ static BOOL PKCIsFocused(void) {
     if ([rawValue isKindOfClass:[NSNumber class]]) {
         focused = ((NSNumber *)rawValue).boolValue;
     }
-    NSNumber *auth = [center valueForKey:@"authorizationStatus"];
-    PKCLog(@"focus check: auth=%@ isFocused=%d raw=%@", auth, (int)focused, rawValue);
     return focused;
 }
 
-#pragma mark - 系统响铃/静音开关（复用 PKC 自带 isSilentMode 判定，仅用于诊断）
+#pragma mark - Hook: AudioServices (统一抑制 PKC 自播通知音，震动仍按专注模式)
 
-// 找到 PKC 镜像内实现了 -isSilentMode 且有 +shared/+sharedInstance 的音频管理类
-static Class PKCSilentModeClass(void) {
-    static Class cached = Nil;
-    if (cached) return cached;
-    int count = objc_getClassList(NULL, 0);
-    if (count <= 0) return Nil;
-    Class *classes = (Class *)calloc((size_t)count, sizeof(Class));
-    if (!classes) return Nil;
-    objc_getClassList(classes, count);
-    for (int i = 0; i < count; i++) {
-        Class cls = classes[i];
-        const char *img = class_getImageName(cls);
-        if (!img || (!strstr(img, "PKC") && !strstr(img, "WeChatTools"))) continue;
-        if (!class_getInstanceMethod(cls, sel_registerName("isSilentMode"))) continue;
-        if (!class_getClassMethod(cls, sel_registerName("shared")) &&
-            !class_getClassMethod(cls, sel_registerName("sharedInstance"))) continue;
-        cached = cls;
-        break;
-    }
-    free(classes);
-    if (cached) PKCLog(@"silent mode class: %s", class_getName(cached));
-    return cached;
-}
-
-static BOOL PKCIsSystemSilent(void) {
-    static id shared = nil;
-    Class cls = PKCSilentModeClass();
-    if (!cls) { PKCLog(@"silent mode class: NOT FOUND"); return NO; }
-    if (!shared) {
-        SEL s = sel_registerName("shared");
-        if (!class_getClassMethod(cls, s)) s = sel_registerName("sharedInstance");
-        shared = ((id (*)(id, SEL))objc_msgSend)((id)cls, s);
-    }
-    if (!shared) return NO;
-    // isSilentMode 可能返回 BOOL 标量或 NSNumber *，兼容两种以避免 arm64 误判
-    uintptr_t raw = (uintptr_t)((id (*)(id, SEL))objc_msgSend)(shared, sel_registerName("isSilentMode"));
-    BOOL silent = NO;
-    if (raw <= 1) {
-        silent = (BOOL)raw;
-    } else {
-        id obj = (id)raw;
-        if ([obj isKindOfClass:[NSNumber class]]) silent = ((NSNumber *)obj).boolValue;
-    }
-    PKCLog(@"silent mode check: %d raw=%p", (int)silent, (void *)raw);
-    return silent;
-}
-
-// 诊断日志：记录应用前后台状态 / 专注 / PKC 静音判定，便于定位后台无声问题
-static void PKCLogDiagnostics(const char *stage) {
-    NSInteger state = -1;
-    Class appCls = NSClassFromString(@"UIApplication");
-    if (appCls) {
-        SEL sharedSel = sel_registerName("sharedApplication");
-        id app = ((id (*)(id, SEL))objc_msgSend)((id)appCls, sharedSel);
-        if (app && [app respondsToSelector:@selector(applicationState)]) {
-            state = (NSInteger)((NSInteger (*)(id, SEL))objc_msgSend)(app, @selector(applicationState));
-        }
-    }
-    PKCLog(@"diag %s: appState=%ld focused=%d silent=%d patchedSlots=%d",
-           stage, (long)state, (int)PKCIsFocused(), (int)PKCIsSystemSilent(), patchedSlotCount);
-}
-
-#pragma mark - Hook: AudioServices (PKC 提示音/系统震动)
-
+// 4095 = kSystemSoundID_Vibrate；>=4096 的 ThirdPartySystemSound 均为 PKC 自播通知音
 static void PKCHookedPlaySound(uint32_t soundID) {
-    if (PKCIsFocused()) { PKCLog(@"suppressed PlaySystemSound(%u)", soundID); return; }
+    if (soundID != 4095) {
+        suppressedCustomSoundCount++;
+        PKCLog(@"suppressed PKC custom system sound(%u) [system notification handles sound]", soundID);
+        return;
+    }
+    if (PKCIsFocused()) { PKCLog(@"suppressed PlaySystemSound(4095)"); return; }
     if (origPlaySound) origPlaySound(soundID);
 }
 
 static void PKCHookedPlayAlertSound(uint32_t soundID) {
-    if (PKCIsFocused()) { PKCLog(@"suppressed PlayAlertSound(%u)", soundID); return; }
+    if (soundID != 4095) {
+        suppressedCustomSoundCount++;
+        PKCLog(@"suppressed PKC custom alert sound(%u)", soundID);
+        return;
+    }
+    if (PKCIsFocused()) { PKCLog(@"suppressed PlayAlertSound(4095)"); return; }
     if (origPlayAlertSound) origPlayAlertSound(soundID);
 }
 
 static void PKCHookedPlaySoundWithCompletion(uint32_t soundID, id completion) {
+    void (^blk)(void) = (void (^)(void))completion;
+    if (soundID != 4095) {
+        suppressedCustomSoundCount++;
+        PKCLog(@"suppressed PKC custom system sound with completion(%u)", soundID);
+        if (blk) blk();
+        return;
+    }
     if (PKCIsFocused()) {
-        PKCLog(@"suppressed PlaySystemSoundWithCompletion(%u)", soundID);
-        if (completion) { void (^blk)(void) = (void (^)(void))completion; blk(); }
+        PKCLog(@"suppressed PlaySystemSoundWithCompletion(4095)");
+        if (blk) blk();
         return;
     }
     if (origPlaySoundWithCompletion) origPlaySoundWithCompletion(soundID, completion);
 }
+
+#pragma mark - Hook: dlsym (拦住 PKC 通过 dlopen(AudioToolbox) 动态取播放函数)
+
+static void *PKCHookedDlsym(void *handle, const char *symbol) {
+    void *result = origDlsym ? origDlsym(handle, symbol) : NULL;
+    if (!symbol) return result;
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    if (!PKCAddressInPKCImage(caller)) return result;
+
+    if (strcmp(symbol, "AudioServicesPlaySystemSound") == 0) {
+        PKCLog(@"dlsym intercepted AudioServicesPlaySystemSound from PKC");
+        return (void *)&PKCHookedPlaySound;
+    }
+    if (strcmp(symbol, "AudioServicesPlayAlertSound") == 0) {
+        PKCLog(@"dlsym intercepted AudioServicesPlayAlertSound from PKC");
+        return (void *)&PKCHookedPlayAlertSound;
+    }
+    if (strcmp(symbol, "AudioServicesPlaySystemSoundWithCompletion") == 0) {
+        PKCLog(@"dlsym intercepted AudioServicesPlaySystemSoundWithCompletion from PKC");
+        return (void *)&PKCHookedPlaySoundWithCompletion;
+    }
+    return result;
+}
+
+#pragma mark - Hook: UNNotificationRequest (给 PKC 本地通知补系统默认提示音)
+
+static id PKCHookedUNNotificationRequestInit(id self, SEL _cmd, id identifier, id content, id trigger) {
+    uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+    BOOL fromPKC = PKCAddressInPKCImage(caller);
+    if (fromPKC && content && [content respondsToSelector:@selector(setSound:)]) {
+        id existing = nil;
+        @try { existing = [content valueForKey:@"sound"]; } @catch (NSException *e) {}
+        if (!existing) {
+            Class soundCls = NSClassFromString(@"UNNotificationSound");
+            id defSound = soundCls ? [soundCls performSelector:@selector(defaultSound)] : nil;
+            if (defSound) {
+                ((void (*)(id, SEL, id))objc_msgSend)(content, @selector(setSound:), defSound);
+                attachedSoundCount++;
+                PKCLog(@"attached UNNotificationSound.defaultSound to PKC notification %@", identifier);
+            } else {
+                PKCLog(@"UNNotificationSound.defaultSound unavailable");
+            }
+        }
+    }
+    if (origNotificationRequestInit) {
+        return ((id (*)(id, SEL, id, id, id))origNotificationRequestInit)(self, _cmd, identifier, content, trigger);
+    }
+    return nil;
+}
+
+static void PKCHookNotificationRequest(void) {
+    if (origNotificationRequestInit) return;
+    Class cls = NSClassFromString(@"UNNotificationRequest");
+    if (!cls) return;
+    SEL sel = sel_registerName("initWithIdentifier:content:trigger:");
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    IMP orig = method_getImplementation(m);
+    if (orig == (IMP)PKCHookedUNNotificationRequestInit) return;
+    if (class_addMethod(cls, sel, (IMP)PKCHookedUNNotificationRequestInit, method_getTypeEncoding(m))) {
+        origNotificationRequestInit = orig;
+    } else {
+        origNotificationRequestInit = method_setImplementation(m, (IMP)PKCHookedUNNotificationRequestInit);
+    }
+    if (origNotificationRequestInit) PKCLog(@"hooked UNNotificationRequest.initWithIdentifier:content:trigger:");
+}
+
+#pragma mark - dyld stub patch (含 _dlsym 重绑定)
 
 static void PKCReplaceSlotIfMatch(uintptr_t *slot, const struct nlist_64 *symtab,
                                   const char *strtab, const uint32_t *indirectSymtab,
@@ -249,9 +276,11 @@ static void PKCReplaceSlotIfMatch(uintptr_t *slot, const struct nlist_64 *symtab
     if (nsym > 0x00FFFFFF) return;
     const char *name = strtab + symtab[nsym].n_un.n_strx;
     uintptr_t replacement = 0;
+    BOOL isDlsym = NO;
     if (strcmp(name, "_AudioServicesPlaySystemSound") == 0) replacement = (uintptr_t)&PKCHookedPlaySound;
     else if (strcmp(name, "_AudioServicesPlayAlertSound") == 0) replacement = (uintptr_t)&PKCHookedPlayAlertSound;
     else if (strcmp(name, "_AudioServicesPlaySystemSoundWithCompletion") == 0) replacement = (uintptr_t)&PKCHookedPlaySoundWithCompletion;
+    else if (strcmp(name, "_dlsym") == 0) { replacement = (uintptr_t)&PKCHookedDlsym; isDlsym = YES; }
     else return;
 
     long pageSize = sysconf(_SC_PAGESIZE);
@@ -262,7 +291,7 @@ static void PKCReplaceSlotIfMatch(uintptr_t *slot, const struct nlist_64 *symtab
     }
     if (*slot == replacement) return;  // 已 patch，避免重复计数
     *slot = replacement;
-    patchedSlotCount++;
+    if (isDlsym) dlsymSlotCount++; else patchedSlotCount++;
     PKCLog(@"patched %s in %s at %p", name, imageName, (void *)slot);
 }
 
@@ -313,12 +342,13 @@ static void PKCPatchImage(const struct mach_header_64 *header, intptr_t slide, c
 }
 
 static void PKCScanAllImages(void) {
+    static int loggedImages = 0;
     uint32_t imageCount = _dyld_image_count();
     for (uint32_t i = 0; i < imageCount; i++) {
         const char *imageName = _dyld_get_image_name(i);
         if (!imageName) continue;
         if (strstr(imageName, "PKC") || strstr(imageName, "WeChatTools")) {
-            PKCLog(@"found image: %s", imageName);
+            if (loggedImages < 4) { PKCLog(@"found image: %s", imageName); loggedImages++; }
             PKCPatchImage((const struct mach_header_64 *)_dyld_get_image_header(i),
                           _dyld_get_image_vmaddr_slide(i), imageName);
         }
@@ -330,9 +360,10 @@ static void PKCDyldImageCallback(const struct mach_header *mh, intptr_t slide) {
     PKCClearImageCache();
     PKCScanAllImages();
     PKCHookFeedbackGenerators();
+    PKCHookNotificationRequest();
 }
 
-#pragma mark - Hook: Taptic Engine (PKC 真正的震动来源)
+#pragma mark - Hook: Taptic Engine (震动跟专注模式同步)
 
 static void PKCHookedImpactOccurred(id self, SEL _cmd) {
     uintptr_t caller = (uintptr_t)__builtin_return_address(0);
@@ -387,8 +418,6 @@ static void PKCHookFeedbackGenerators(void) {
             origImpactWithIntensity = PKCSwizzleInstanceMethod(impactCls, s2, (IMP)PKCHookedImpactWithIntensity);
             if (origImpactWithIntensity) PKCLog(@"hooked UIImpactFeedbackGenerator.impactOccurredWithIntensity:");
         }
-    } else {
-        PKCLog(@"UIImpactFeedbackGenerator class not available yet");
     }
 
     Class notifCls = NSClassFromString(@"UINotificationFeedbackGenerator");
@@ -421,33 +450,52 @@ static void PKCEnsureFocusAuthorization(void) {
     }
 }
 
+static void PKCLogDiagnostics(const char *stage) {
+    NSInteger state = -1;
+    Class appCls = NSClassFromString(@"UIApplication");
+    if (appCls) {
+        id app = ((id (*)(id, SEL))objc_msgSend)((id)appCls, sel_registerName("sharedApplication"));
+        if (app && [app respondsToSelector:@selector(applicationState)]) {
+            state = (NSInteger)((NSInteger (*)(id, SEL))objc_msgSend)(app, @selector(applicationState));
+        }
+    }
+    PKCLog(@"diag %s: appState=%ld focused=%d slots=%d dlsymSlots=%d sounds=%d suppressed=%d",
+           stage, (long)state, (int)PKCIsFocused(), patchedSlotCount, dlsymSlotCount,
+           attachedSoundCount, suppressedCustomSoundCount);
+}
+
 __attribute__((constructor)) static void PKCTweakInit(void) {
+    // 必须在重绑定 _dlsym 之前保存真实函数指针
+    origDlsym = (PKCDlsymFn)dlsym(RTLD_DEFAULT, "dlsym");
     origPlaySound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSound");
     origPlayAlertSound = (PKCPlaySoundFn)dlsym(RTLD_DEFAULT, "AudioServicesPlayAlertSound");
     origPlaySoundWithCompletion = (PKCPlaySoundCompletionFn)dlsym(RTLD_DEFAULT, "AudioServicesPlaySystemSoundWithCompletion");
-    PKCLog(@"init v7 (no audio hooks): Sound=%p Alert=%p WithCompletion=%p", (void *)origPlaySound,
+    PKCLog(@"init v8: dlsym=%p Sound=%p Alert=%p WithCompletion=%p",
+           (void *)origDlsym, (void *)origPlaySound,
            (void *)origPlayAlertSound, (void *)origPlaySoundWithCompletion);
 
     PKCEnsureFocusAuthorization();
-    // 公开 API：注册镜像加载回调，并对已加载镜像立即回调一次
     _dyld_register_func_for_add_image(PKCDyldImageCallback);
     PKCHookFeedbackGenerators();
+    PKCHookNotificationRequest();
     PKCScanAllImages();
-    PKCLog(@"init done, slots patched = %d", patchedSlotCount);
+    PKCLog(@"init done, slots=%d dlsymSlots=%d", patchedSlotCount, dlsymSlotCount);
     PKCLogDiagnostics("init");
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
+        PKCHookNotificationRequest();
         PKCScanAllImages();
-        PKCLog(@"delayed 2s rescan, slots patched = %d", patchedSlotCount);
+        PKCLog(@"delayed 2s rescan, slots=%d dlsymSlots=%d", patchedSlotCount, dlsymSlotCount);
         PKCLogDiagnostics("2s");
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         PKCHookFeedbackGenerators();
+        PKCHookNotificationRequest();
         PKCScanAllImages();
-        PKCLog(@"delayed 8s rescan, slots patched = %d", patchedSlotCount);
+        PKCLog(@"delayed 8s rescan, slots=%d dlsymSlots=%d", patchedSlotCount, dlsymSlotCount);
         PKCLogDiagnostics("8s");
     });
 }
